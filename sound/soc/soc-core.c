@@ -3730,6 +3730,16 @@ int snd_soc_of_get_dai_link_codecs(struct device *dev,
 	/* Parse the list */
 	for_each_link_codecs(dai_link, index, component) {
 		ret = snd_soc_of_get_dlc(of_node, NULL, component, index);
+		if (ret && of_device_is_compatible(dev->of_node, "oneplus,martini-sndcard")) {
+			struct of_phandle_args spec;
+
+			if (!of_parse_phandle_with_args(of_node, "sound-dai",
+						       "#sound-dai-cells", index, &spec)) {
+				trace_printk("martini_codec_dai index=%d node=%s ret=%d\n",
+					     index, of_node_full_name(spec.np), ret);
+				of_node_put(spec.np);
+			}
+		}
 		if (ret)
 			goto err;
 	}

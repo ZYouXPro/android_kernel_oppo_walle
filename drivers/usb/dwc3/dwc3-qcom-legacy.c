@@ -483,6 +483,25 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (ret)
 		dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
 
+	/*
+	 * This glue driver supplies the software VBUS override at probe.
+	 * The Martini peripheral needs it restored after QSCRATCH state loss.
+	 */
+	if (of_machine_is_compatible("oneplus,martini") &&
+	    !qcom->edev && qcom->mode != USB_DR_MODE_HOST &&
+	    !dwc3_qcom_is_host(qcom)) {
+		u32 hs = readl(qcom->qscratch_base + QSCRATCH_HS_PHY_CTRL);
+		u32 ss = readl(qcom->qscratch_base + QSCRATCH_SS_PHY_CTRL);
+		u32 mask = UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL;
+
+		if ((hs & mask) != mask || !(ss & LANE0_PWR_PRESENT)) {
+			dwc3_qcom_vbus_override_enable(qcom, true);
+			dev_info_ratelimited(qcom->dev,
+					     "Martini USB: restored VBUS override hs=%#x ss=%#x\n",
+					     hs, ss);
+		}
+	}
+
 	/* Clear existing events from PHY related to L2 in/out */
 	for (i = 0; i < qcom->num_ports; i++) {
 		dwc3_qcom_setbits(qcom->qscratch_base,
@@ -730,6 +749,14 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 	return ret;
 }
 
+void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
+
+static void martini_usb_note(struct device *dev, const char *step, int result)
+{
+	if (!strncmp(dev_name(dev), "a6f8800.", sizeof("a6f8800.") - 1))
+		martini_probe_note(7, step, dev_name(dev), result);
+}
+
 static int dwc3_qcom_probe(struct platform_device *pdev)
 {
 	struct device_node	*np = pdev->dev.of_node;
@@ -746,6 +773,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, qcom);
 	qcom->dev = &pdev->dev;
 
+	martini_usb_note(dev, "QSCRATCH reset", 0);
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
 		return dev_err_probe(&pdev->dev, PTR_ERR(qcom->resets),
@@ -766,13 +794,17 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		goto reset_assert;
 	}
 
+	martini_usb_note(dev, "QSCRATCH clocks", 0);
 	ret = dwc3_qcom_clk_init(qcom, of_clk_get_parent_count(np));
+	martini_usb_note(dev, "QSCRATCH clocks result", ret);
 	if (ret) {
 		dev_err_probe(dev, ret, "failed to get clocks\n");
 		goto reset_assert;
 	}
 
+	martini_usb_note(dev, "QSCRATCH map", 0);
 	qcom->qscratch_base = devm_platform_ioremap_resource(pdev, 0);
+	martini_usb_note(dev, "QSCRATCH map result", PTR_ERR_OR_ZERO(qcom->qscratch_base));
 	if (IS_ERR(qcom->qscratch_base)) {
 		ret = PTR_ERR(qcom->qscratch_base);
 		goto clk_disable;
@@ -793,7 +825,9 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ignore_pipe_clk)
 		dwc3_qcom_select_utmi_clk(qcom);
 
+	martini_usb_note(dev, "QSCRATCH register core", 0);
 	ret = dwc3_qcom_of_register_core(pdev);
+	martini_usb_note(dev, "QSCRATCH register core result", ret);
 	if (ret) {
 		dev_err(dev, "failed to register DWC3 Core, err=%d\n", ret);
 		goto clk_disable;
@@ -806,8 +840,11 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	qcom->mode = usb_get_dr_mode(&qcom->dwc3->dev);
 
 	/* enable vbus override for device mode */
-	if (qcom->mode != USB_DR_MODE_HOST)
+	if (qcom->mode != USB_DR_MODE_HOST) {
+		martini_usb_note(dev, "QSCRATCH VBUS access", 0);
 		dwc3_qcom_vbus_override_enable(qcom, true);
+		martini_usb_note(dev, "QSCRATCH VBUS done", 0);
+	}
 
 	/* register extcon to override sw_vbus on Vbus change later */
 	ret = dwc3_qcom_register_extcon(qcom);

@@ -337,7 +337,11 @@ struct f2fs_inode {
 						/* 0 bit: chksum flag
 						 * [8,15] bits: compress level
 						 */
-			__le32 i_extra_end[0];	/* for attribute size calculation */
+			__le32 i_extra_end[0];	/* end of upstream attributes */
+			__le32 i_inner_ino;	/* ColorOS layered inode */
+			__le32 i_dedup_flags;
+			__le32 i_dedup_rsvd;
+			__le32 i_oplus_extra_end[0];
 		} __packed;
 		__le32 i_addr[DEF_ADDRS_PER_INODE];	/* Pointers to data blocks */
 	};

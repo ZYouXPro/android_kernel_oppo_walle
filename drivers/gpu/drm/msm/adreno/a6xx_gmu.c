@@ -64,6 +64,7 @@ static irqreturn_t a6xx_hfi_irq(int irq, void *data)
 	u32 status;
 
 	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
+	status &= A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT;
 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, status);
 
 	if (status & A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT) {
@@ -131,7 +132,7 @@ void a6xx_gmu_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
 
 	gpu_freq = dev_pm_opp_get_freq(opp);
 
-	if (gpu_freq == gmu->freq)
+	if (gpu_freq == gmu->freq && !gmu->freq_needs_update)
 		return;
 
 	for (perf_index = 0; perf_index < gmu->nr_gpu_freqs - 1; perf_index++)
@@ -169,8 +170,18 @@ void a6xx_gmu_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
 		}
 	}
 
+	if (!suspended && !gmu->legacy) {
+		ret = a6xx_hfi_set_freq(gmu, perf_index, bw_index);
+		if (ret) {
+			/* A late ACK may still apply the vote. */
+			gmu->freq_needs_update = true;
+			return;
+		}
+	}
+
 	gmu->current_perf_index = perf_index;
 	gmu->freq = gmu->gpu_freqs[perf_index];
+	gmu->freq_needs_update = suspended;
 
 	trace_msm_gmu_freq_change(gmu->freq, perf_index);
 
@@ -184,7 +195,6 @@ void a6xx_gmu_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
 		return;
 
 	if (!gmu->legacy) {
-		a6xx_hfi_set_freq(gmu, perf_index, bw_index);
 		/* With Bandwidth voting, we now vote for all resources, so skip OPP set */
 		if (!bw_index)
 			dev_pm_opp_set_opp(&gpu->pdev->dev, opp);

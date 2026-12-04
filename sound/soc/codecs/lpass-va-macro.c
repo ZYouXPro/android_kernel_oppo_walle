@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/init.h>
@@ -10,6 +11,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <sound/soc.h>
@@ -17,6 +19,7 @@
 #include <sound/tlv.h>
 
 #include "lpass-macro-common.h"
+#include "lpass-tx-macro.h"
 
 /* VA macro registers */
 #define CDC_VA_CLK_RST_CTRL_MCLK_CONTROL	(0x0000)
@@ -64,8 +67,15 @@
 #define CDC_VA_TOP_CSR_I2S_CLK			(0x00A8)
 #define CDC_VA_TOP_CSR_I2S_RESET		(0x00AC)
 #define CDC_VA_TOP_CSR_CORE_ID_0		(0x00C0)
+ #define CORE_ID_0_REV_MAJ			GENMASK(7, 0)
 #define CDC_VA_TOP_CSR_CORE_ID_1		(0x00C4)
+#define CORE_ID_1_HAS_WSAMACRO			BIT(0)
+#define CORE_ID_1_HAS_RXMACRO			BIT(1)
+#define CORE_ID_1_HAS_TXMACRO			BIT(2)
+#define CORE_ID_1_HAS_VAMACRO			BIT(3)
 #define CDC_VA_TOP_CSR_CORE_ID_2		(0x00C8)
+ #define CORE_ID_2_REV_MIN			GENMASK(7, 4)
+ #define CORE_ID_2_REV_STEP			GENMASK(3, 0)
 #define CDC_VA_TOP_CSR_CORE_ID_3		(0x00CC)
 #define CDC_VA_TOP_CSR_SWR_MIC_CTL0		(0x00D0)
 #define CDC_VA_TOP_CSR_SWR_MIC_CTL1		(0x00D4)
@@ -196,6 +206,18 @@ enum {
 
 struct va_macro {
 	struct device *dev;
+	struct snd_soc_component *tx_provider;
+	bool bolero2;
+	bool dapm_mclk_held;
+	bool dapm_pm_held;
+	bool fsgen_failed;
+	/* Serialized by the same-card TX native-DMIC provider, including remove.
+	 * TX0..7 own bits 0..7; VA DMIC0..7 own bits 8..15.
+	 */
+	unsigned long dmic_owners;
+	u8 owner_dmic[16];
+	u8 owner_div[16];
+	u8 dmic_failed;
 	unsigned long active_ch_mask[VA_MACRO_MAX_DAIS];
 	unsigned long active_ch_cnt[VA_MACRO_MAX_DAIS];
 	u16 dmic_clk_div;
@@ -225,6 +247,7 @@ struct va_macro {
 #define to_va_macro(_hw) container_of(_hw, struct va_macro, hw)
 
 struct va_macro_data {
+	bool bolero2;
 	bool has_swr_master;
 	bool has_npl_clk;
 	int version;
@@ -234,6 +257,15 @@ static const struct va_macro_data sm8250_va_data = {
 	.has_swr_master = false,
 	.has_npl_clk = false,
 	.version = LPASS_CODEC_VERSION_1_0,
+};
+
+static const struct va_macro_data sm8350_va_data = {
+	.bolero2 = true,
+};
+
+static const struct va_macro_data sc7280_va_data = {
+	.has_swr_master = false,
+	.has_npl_clk = false,
 };
 
 static const struct va_macro_data sm8450_va_data = {
@@ -449,6 +481,73 @@ static const struct regmap_config va_regmap_config = {
 	.writeable_reg = va_is_rw_register,
 };
 
+/* Bolero 2.0 shares this VA FS generator between the codec macros. The
+ * four-step sequence is the RMX2202 stock qcom,fs-gen-sequence, rebased
+ * from Bolero's VA register window. CCF serializes prepare/unprepare.
+ */
+static const struct reg_sequence va_bolero2_fsgen_sequence[] = {
+	{ CDC_VA_CLK_RST_CTRL_MCLK_CONTROL, CDC_VA_MCLK_CONTROL_EN },
+	{ CDC_VA_CLK_RST_CTRL_FS_CNT_CONTROL, CDC_VA_FS_CONTROL_EN | CDC_VA_FS_COUNTER_CLR },
+	{ CDC_VA_CLK_RST_CTRL_FS_CNT_CONTROL, CDC_VA_FS_CONTROL_EN },
+	{ CDC_VA_TOP_CSR_TOP_CFG0, CDC_VA_FS_BROADCAST_EN },
+};
+
+static unsigned int va_bolero2_fsgen_mask(unsigned int reg)
+{
+	if (reg == CDC_VA_CLK_RST_CTRL_FS_CNT_CONTROL)
+		return CDC_VA_FS_CONTROL_EN | CDC_VA_FS_COUNTER_CLR;
+	if (reg == CDC_VA_TOP_CSR_TOP_CFG0)
+		return CDC_VA_FS_BROADCAST_EN;
+	return CDC_VA_MCLK_CONTROL_EN;
+}
+
+static int va_bolero2_fsgen_off(struct va_macro *va)
+{
+	int i, ret, first = 0;
+
+	/* Stock releases the sequence backwards, including both FS writes. */
+	for (i = ARRAY_SIZE(va_bolero2_fsgen_sequence) - 1; i >= 0; i--) {
+		unsigned int reg = va_bolero2_fsgen_sequence[i].reg;
+
+		ret = regmap_write_bits(va->regmap, reg, va_bolero2_fsgen_mask(reg), 0);
+		if (ret && !first)
+			first = ret;
+	}
+	WRITE_ONCE(va->fsgen_failed, first != 0);
+	return first;
+}
+
+static int va_bolero2_fsgen_enable(struct va_macro *va)
+{
+	unsigned int i;
+	int ret;
+
+	/* CCF has resumed VA and serialized this first prepare. Repair only
+	 * the zero-user state left by an uncertain unprepare or rollback.
+	 */
+	if (READ_ONCE(va->fsgen_failed)) {
+		ret = va_bolero2_fsgen_off(va);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < ARRAY_SIZE(va_bolero2_fsgen_sequence); i++) {
+		const struct reg_sequence *seq = &va_bolero2_fsgen_sequence[i];
+
+		ret = regmap_write_bits(va->regmap, seq->reg,
+					va_bolero2_fsgen_mask(seq->reg), seq->def);
+		if (ret)
+			goto rollback;
+	}
+	regcache_mark_dirty(va->regmap);
+	ret = regcache_sync_region(va->regmap, 0, VA_MAX_OFFSET);
+	if (!ret)
+		return 0;
+rollback:
+	/* Force writes: regmap's cache may contain a failed write's value. */
+	va_bolero2_fsgen_off(va);
+	return ret;
+}
+
 static int va_clk_rsc_fs_gen_request(struct va_macro *va, bool enable)
 {
 	struct regmap *regmap = va->regmap;
@@ -502,29 +601,65 @@ static int va_macro_mclk_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
 	struct va_macro *va = snd_soc_component_get_drvdata(comp);
+	int ret = 0;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		return clk_prepare_enable(va->fsgen);
+		if (va->dapm_mclk_held)
+			break;
+		/* Bolero 2.0 non-LPI uses TX's internal MCLK. TX runtime
+		 * resume takes the shared fsgen. The CCF callback must never
+		 * call back into this supply or into TX runtime PM.
+		 */
+		if (va->bolero2) {
+			if (!va->dapm_pm_held) {
+				ret = pm_runtime_resume_and_get(va->dev);
+				if (ret < 0)
+					return ret;
+				va->dapm_pm_held = true;
+			}
+			ret = lpass_tx_macro_bolero2_supply_set(va->tx_provider, true);
+		} else {
+			ret = clk_prepare_enable(va->fsgen);
+		}
+		if (!ret)
+			va->dapm_mclk_held = true;
+		break;
 	case SND_SOC_DAPM_POST_PMD:
-		clk_disable_unprepare(va->fsgen);
+		if (!va->dapm_mclk_held && !va->dapm_pm_held)
+			break;
+		if (va->bolero2)
+			ret = lpass_tx_macro_bolero2_supply_set(va->tx_provider, false);
+		else
+			clk_disable_unprepare(va->fsgen);
+		if (!ret) {
+			va->dapm_mclk_held = false;
+			if (va->dapm_pm_held) {
+				va->dapm_pm_held = false;
+				pm_runtime_mark_last_busy(va->dev);
+				pm_runtime_put_autosuspend(va->dev);
+			}
+		}
+		break;
 	}
-
-	return 0;
+	return ret;
 }
 
 static int va_macro_put_dec_enum(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_dapm_widget *widget =
-		snd_soc_dapm_kcontrol_widget(kcontrol);
+	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_to_widget(kcontrol);
 	struct snd_soc_component *component =
 		snd_soc_dapm_to_component(widget->dapm);
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
-	unsigned int val;
+	struct va_macro *va = snd_soc_component_get_drvdata(component);
+	unsigned int val, mode;
+	int ret;
 	u16 mic_sel_reg;
 
 	val = ucontrol->value.enumerated.item[0];
+	if (val >= e->items)
+		return -EINVAL;
 
 	switch (e->reg) {
 	case CDC_VA_INP_MUX_ADC_MUX0_CFG0:
@@ -545,10 +680,27 @@ static int va_macro_put_dec_enum(struct snd_kcontrol *kcontrol,
 		return -EINVAL;
 	}
 
-	if (val != 0)
-		snd_soc_component_update_bits(component, mic_sel_reg,
-					      CDC_VA_TX_PATH_ADC_DMIC_SEL_MASK,
-					      CDC_VA_TX_PATH_ADC_DMIC_SEL_DMIC);
+	if (val) {
+		mode = CDC_VA_TX_PATH_ADC_DMIC_SEL_DMIC;
+		if (va->bolero2 && e->shift_l == 0) {
+			/* Stock SMIC selectors 1..4 take ADC mode, 5..12 DMIC.
+			 * Shared TX dividers are set once by the mic gate at power-up.
+			 */
+			if (val < 5) {
+				mode = CDC_VA_TX_PATH_ADC_DMIC_SEL_ADC;
+			} else {
+				ret = snd_soc_component_update_bits(component,
+								    CDC_VA_TOP_CSR_DMIC_CFG,
+								    CDC_VA_RESET_ALL_DMICS_MASK, 0);
+				if (ret < 0)
+					return ret;
+			}
+		}
+		ret = snd_soc_component_update_bits(component, mic_sel_reg,
+						    CDC_VA_TX_PATH_ADC_DMIC_SEL_MASK, mode);
+		if (ret < 0)
+			return ret;
+	}
 
 	return snd_soc_dapm_put_enum_double(kcontrol, ucontrol);
 }
@@ -556,8 +708,7 @@ static int va_macro_put_dec_enum(struct snd_kcontrol *kcontrol,
 static int va_macro_tx_mixer_get(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_dapm_widget *widget =
-		snd_soc_dapm_kcontrol_widget(kcontrol);
+	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_to_widget(kcontrol);
 	struct snd_soc_component *component =
 				snd_soc_dapm_to_component(widget->dapm);
 	struct soc_mixer_control *mc =
@@ -577,8 +728,7 @@ static int va_macro_tx_mixer_get(struct snd_kcontrol *kcontrol,
 static int va_macro_tx_mixer_put(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_dapm_widget *widget =
-					snd_soc_dapm_kcontrol_widget(kcontrol);
+	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_to_widget(kcontrol);
 	struct snd_soc_component *component =
 				snd_soc_dapm_to_component(widget->dapm);
 	struct snd_soc_dapm_update *update = NULL;
@@ -601,6 +751,152 @@ static int va_macro_tx_mixer_put(struct snd_kcontrol *kcontrol,
 
 	return 0;
 }
+
+/* Register encodings, not literal divisors: DIV4 is 2, DIV16 is 5. */
+static int va_native_dmic_div(struct va_macro *va, unsigned int pair,
+			      unsigned long owners, unsigned int owner,
+			      unsigned int mic, unsigned int div)
+{
+	unsigned int i, source, divider;
+	int fastest = -1;
+
+	for (i = 0; i < ARRAY_SIZE(va->owner_dmic); i++) {
+		if (!(owners & BIT(i)))
+			continue;
+		source = i == owner ? mic : va->owner_dmic[i];
+		divider = i == owner ? div : va->owner_div[i];
+		if (source / 2 == pair && (fastest < 0 || divider < fastest))
+			fastest = divider;
+	}
+	return fastest;
+}
+
+static int va_native_dmic_apply(struct va_macro *va, unsigned int pair,
+				int divider, bool running)
+{
+	unsigned int reg = CDC_VA_TOP_CSR_DMIC0_CTL + 4 * pair;
+	unsigned int change = BIT(pair);
+	int ret;
+
+	if (divider >= 0) {
+		ret = regmap_write_bits(va->regmap, CDC_VA_TOP_CSR_DMIC_CFG,
+					CDC_VA_RESET_ALL_DMICS_MASK, 0);
+		if (ret)
+			return ret;
+		if (running) {
+			ret = regmap_write_bits(va->regmap, CDC_VA_TOP_CSR_DMIC_CFG,
+						change, change);
+			if (ret)
+				return ret;
+		}
+		ret = regmap_write_bits(va->regmap, reg, CDC_VA_DMIC_CLK_SEL_MASK,
+					divider << CDC_VA_DMIC_CLK_SEL_SHFT);
+		if (ret)
+			return ret;
+		ret = regmap_write_bits(va->regmap, reg, CDC_VA_DMIC_EN_MASK,
+					CDC_VA_DMIC_ENABLE);
+	} else {
+		ret = regmap_write_bits(va->regmap, reg, CDC_VA_DMIC_EN_MASK, 0);
+		if (ret)
+			return ret;
+		ret = regmap_write_bits(va->regmap, reg, CDC_VA_DMIC_CLK_SEL_MASK, 0);
+	}
+	if (ret)
+		return ret;
+	return regmap_write_bits(va->regmap, CDC_VA_TOP_CSR_DMIC_CFG, change, 0);
+}
+
+static int va_native_dmic_set(void *data, unsigned int owner, unsigned int mic,
+			      unsigned int divider, bool enable, bool *busy)
+{
+	struct va_macro *va = data;
+	unsigned long next;
+	unsigned int pair;
+	int old, desired, ret = 0;
+
+	if (owner >= ARRAY_SIZE(va->owner_dmic) ||
+	    (enable && (mic >= 8 || divider > VA_MACRO_CLK_DIV_16))) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (va->dmic_owners & BIT(owner)) {
+		if (enable && (mic != va->owner_dmic[owner] ||
+			       divider != va->owner_div[owner])) {
+			ret = -EBUSY;
+			goto out;
+		}
+		/* Release uses the acquired source, never a changed mixer value. */
+		mic = va->owner_dmic[owner];
+	}
+	next = enable ? va->dmic_owners | BIT(owner) : va->dmic_owners & ~BIT(owner);
+	/* Repair only committed owners before admitting a new one. Otherwise a
+	 * later pair's failure could leave the new source running unaccounted.
+	 */
+	for (pair = 0; pair < 4; pair++) {
+		if (!(va->dmic_failed & BIT(pair)))
+			continue;
+		old = va_native_dmic_div(va, pair, va->dmic_owners, 16, 0, 0);
+		ret = va_native_dmic_apply(va, pair, old, true);
+		if (ret)
+			goto out;
+		va->dmic_failed &= ~BIT(pair);
+	}
+	if (next == va->dmic_owners)
+		goto out;
+	pair = mic / 2;
+	old = va_native_dmic_div(va, pair, va->dmic_owners, 16, 0, 0);
+	desired = va_native_dmic_div(va, pair, next, owner, mic, divider);
+	if (old != desired) {
+		ret = va_native_dmic_apply(va, pair, desired, old >= 0);
+		if (ret) {
+			/* A failed write may have reached hardware. Force the old
+			 * committed state; uncertain rollback keeps PM and MCLK.
+			 */
+			if (va_native_dmic_apply(va, pair, old, true))
+				va->dmic_failed |= BIT(pair);
+			goto out;
+		}
+	}
+	va->dmic_owners = next;
+	if (enable) {
+		va->owner_dmic[owner] = mic;
+		va->owner_div[owner] = divider;
+	}
+out:
+	*busy = va->dmic_owners || va->dmic_failed;
+	return ret;
+}
+
+static int va_native_dmic_shutdown(void *data, bool *busy)
+{
+	struct va_macro *va = data;
+	unsigned int pair, owner;
+	int ret = 0, err;
+
+	for (pair = 0; pair < 4; pair++) {
+		if (!(va->dmic_failed & BIT(pair)) &&
+		    va_native_dmic_div(va, pair, va->dmic_owners, 16, 0, 0) < 0)
+			continue;
+		err = va_native_dmic_apply(va, pair, -1, true);
+		if (err) {
+			va->dmic_failed |= BIT(pair);
+			if (!ret)
+				ret = err;
+			continue;
+		}
+		va->dmic_failed &= ~BIT(pair);
+		for (owner = 0; owner < ARRAY_SIZE(va->owner_dmic); owner++)
+			if (va->owner_dmic[owner] / 2 == pair)
+				va->dmic_owners &= ~BIT(owner);
+	}
+	*busy = va->dmic_owners || va->dmic_failed;
+	return ret;
+}
+
+static const struct lpass_dmic_ops va_native_dmic_ops = {
+	.set = va_native_dmic_set,
+	.shutdown = va_native_dmic_shutdown,
+};
 
 static int va_dmic_clk_enable(struct snd_soc_component *component,
 			      u32 dmic, bool enable)
@@ -713,19 +1009,28 @@ static int va_dmic_clk_enable(struct snd_soc_component *component,
 	return 0;
 }
 
+static int va_native_dmic_request(struct va_macro *va, unsigned int dmic, bool enable)
+{
+	return lpass_tx_macro_bolero2_dmic_set(va->tx_provider, 8 + dmic, dmic,
+					     va->dmic_clk_div, enable);
+}
+
 static int va_macro_enable_dmic(struct snd_soc_dapm_widget *w,
 				struct snd_kcontrol *kcontrol, int event)
 {
 	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct va_macro *va = snd_soc_component_get_drvdata(comp);
 	unsigned int dmic = w->shift;
 
+	if (event != SND_SOC_DAPM_PRE_PMU && event != SND_SOC_DAPM_POST_PMD)
+		return 0;
+	if (va->bolero2)
+		return va_native_dmic_request(va, dmic, event == SND_SOC_DAPM_PRE_PMU);
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		va_dmic_clk_enable(comp, dmic, true);
-		break;
+		return va_dmic_clk_enable(comp, dmic, true);
 	case SND_SOC_DAPM_POST_PMD:
-		va_dmic_clk_enable(comp, dmic, false);
-		break;
+		return va_dmic_clk_enable(comp, dmic, false);
 	}
 
 	return 0;
@@ -739,6 +1044,8 @@ static int va_macro_enable_dec(struct snd_soc_dapm_widget *w,
 	u16 tx_vol_ctl_reg, dec_cfg_reg, hpf_gate_reg;
 	u16 tx_gain_ctl_reg;
 	u8 hpf_cut_off_freq;
+	unsigned int source, selector;
+	int ret;
 
 	struct va_macro *va = snd_soc_component_get_drvdata(comp);
 
@@ -761,6 +1068,39 @@ static int va_macro_enable_dec(struct snd_soc_dapm_widget *w,
 		/* Enable TX PGA Mute */
 		break;
 	case SND_SOC_DAPM_POST_PMU:
+		/* DAPM can reach POST even after a failed supply PRE event. */
+		if (va->bolero2 && !va->dapm_mclk_held)
+			return -EIO;
+		if (va->tx_provider) {
+			ret = regmap_read(va->regmap,
+					  CDC_VA_INP_MUX_ADC_MUX0_CFG1 + 8 * decimator,
+					  &source);
+			if (ret)
+				return ret;
+			if (source & BIT(0)) {
+				ret = lpass_tx_macro_bolero2_mic_set(va->tx_provider,
+								     8 + decimator, true);
+				if (ret)
+					return ret;
+			} else {
+				ret = regmap_read(va->regmap,
+						  CDC_VA_INP_MUX_ADC_MUX0_CFG0 + 8 * decimator,
+						  &selector);
+				if (ret)
+					return ret;
+				selector = (selector >> 4) & 0xf;
+				if (selector > 8)
+					return -EINVAL;
+				/* The powered input widget owns this physical DMIC.
+				 * Retry its PRE request before enabling the decimator.
+				 */
+				if (selector) {
+					ret = va_native_dmic_request(va, selector - 1, true);
+					if (ret)
+						return ret;
+				}
+			}
+		}
 		/* Enable TX CLK */
 		snd_soc_component_update_bits(comp, tx_vol_ctl_reg,
 					      CDC_VA_TX_PATH_CLK_EN_MASK,
@@ -806,6 +1146,11 @@ static int va_macro_enable_dec(struct snd_soc_dapm_widget *w,
 		snd_soc_component_write(comp, tx_gain_ctl_reg,
 			snd_soc_component_read(comp, tx_gain_ctl_reg));
 		break;
+	case SND_SOC_DAPM_PRE_PMD:
+		if (va->tx_provider)
+			return lpass_tx_macro_bolero2_mic_set(va->tx_provider,
+							    8 + decimator, false);
+		break;
 	case SND_SOC_DAPM_POST_PMD:
 		/* Disable TX CLK */
 		snd_soc_component_update_bits(comp, tx_vol_ctl_reg,
@@ -819,7 +1164,7 @@ static int va_macro_enable_dec(struct snd_soc_dapm_widget *w,
 static int va_macro_dec_mode_get(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *comp = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
 	struct va_macro *va = snd_soc_component_get_drvdata(comp);
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
 	int path = e->shift_l;
@@ -832,7 +1177,7 @@ static int va_macro_dec_mode_get(struct snd_kcontrol *kcontrol,
 static int va_macro_dec_mode_put(struct snd_kcontrol *kcontrol,
 				 struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *comp = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *comp = snd_kcontrol_chip(kcontrol);
 	int value = ucontrol->value.enumerated.item[0];
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
 	int path = e->shift_l;
@@ -1128,7 +1473,6 @@ static const struct snd_soc_dapm_widget va_macro_dapm_widgets[] = {
 	SND_SOC_DAPM_MUX("VA DMIC MUX2", SND_SOC_NOPM, 0, 0, &va_dmic2_mux),
 	SND_SOC_DAPM_MUX("VA DMIC MUX3", SND_SOC_NOPM, 0, 0, &va_dmic3_mux),
 
-	SND_SOC_DAPM_REGULATOR_SUPPLY("vdd-micb", 0, 0),
 	SND_SOC_DAPM_INPUT("DMIC0 Pin"),
 	SND_SOC_DAPM_INPUT("DMIC1 Pin"),
 	SND_SOC_DAPM_INPUT("DMIC2 Pin"),
@@ -1317,18 +1661,188 @@ static const struct snd_kcontrol_new va_macro_snd_controls[] = {
 		     va_macro_dec_mode_get, va_macro_dec_mode_put),
 };
 
+static const char * const va_smic_bolero2_text[] = {
+	"ZERO", "SWR_MIC0", "SWR_MIC1", "SWR_MIC2", "SWR_MIC3",
+	"SWR_MIC4", "SWR_MIC5", "SWR_MIC6", "SWR_MIC7",
+	"SWR_MIC8", "SWR_MIC9", "SWR_MIC10", "SWR_MIC11"
+};
+
+static SOC_ENUM_SINGLE_DECL(va_smic0_bolero2_enum,
+		CDC_VA_INP_MUX_ADC_MUX0_CFG0, 0, va_smic_bolero2_text);
+static const struct snd_kcontrol_new va_smic0_bolero2_mux =
+	SOC_DAPM_ENUM_EXT("va_smic0", va_smic0_bolero2_enum,
+			  snd_soc_dapm_get_enum_double, va_macro_put_dec_enum);
+
+static SOC_ENUM_SINGLE_DECL(va_smic1_bolero2_enum,
+		CDC_VA_INP_MUX_ADC_MUX1_CFG0, 0, va_smic_bolero2_text);
+static const struct snd_kcontrol_new va_smic1_bolero2_mux =
+	SOC_DAPM_ENUM_EXT("va_smic1", va_smic1_bolero2_enum,
+			  snd_soc_dapm_get_enum_double, va_macro_put_dec_enum);
+
+static SOC_ENUM_SINGLE_DECL(va_smic2_bolero2_enum,
+		CDC_VA_INP_MUX_ADC_MUX2_CFG0, 0, va_smic_bolero2_text);
+static const struct snd_kcontrol_new va_smic2_bolero2_mux =
+	SOC_DAPM_ENUM_EXT("va_smic2", va_smic2_bolero2_enum,
+			  snd_soc_dapm_get_enum_double, va_macro_put_dec_enum);
+
+static SOC_ENUM_SINGLE_DECL(va_smic3_bolero2_enum,
+		CDC_VA_INP_MUX_ADC_MUX3_CFG0, 0, va_smic_bolero2_text);
+static const struct snd_kcontrol_new va_smic3_bolero2_mux =
+	SOC_DAPM_ENUM_EXT("va_smic3", va_smic3_bolero2_enum,
+			  snd_soc_dapm_get_enum_double, va_macro_put_dec_enum);
+
+static const struct snd_soc_dapm_widget va_bolero2_widgets[] = {
+	SND_SOC_DAPM_INPUT("VA SWR_INPUT"),
+	SND_SOC_DAPM_MUX("VA SMIC MUX0", SND_SOC_NOPM, 0, 0, &va_smic0_bolero2_mux),
+	SND_SOC_DAPM_MUX("VA SMIC MUX1", SND_SOC_NOPM, 0, 0, &va_smic1_bolero2_mux),
+	SND_SOC_DAPM_MUX("VA SMIC MUX2", SND_SOC_NOPM, 0, 0, &va_smic2_bolero2_mux),
+	SND_SOC_DAPM_MUX("VA SMIC MUX3", SND_SOC_NOPM, 0, 0, &va_smic3_bolero2_mux),
+};
+
+static const struct snd_soc_dapm_route va_bolero2_routes[] = {
+	{ "VA DEC0 MUX", "SWR_MIC", "VA SMIC MUX0" },
+	{ "VA SMIC MUX0", "SWR_MIC0", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC1", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC2", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC3", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC4", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC5", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC6", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC7", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC8", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC9", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC10", "VA SWR_INPUT" },
+	{ "VA SMIC MUX0", "SWR_MIC11", "VA SWR_INPUT" },
+	{ "VA DEC1 MUX", "SWR_MIC", "VA SMIC MUX1" },
+	{ "VA SMIC MUX1", "SWR_MIC0", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC1", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC2", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC3", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC4", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC5", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC6", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC7", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC8", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC9", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC10", "VA SWR_INPUT" },
+	{ "VA SMIC MUX1", "SWR_MIC11", "VA SWR_INPUT" },
+	{ "VA DEC2 MUX", "SWR_MIC", "VA SMIC MUX2" },
+	{ "VA SMIC MUX2", "SWR_MIC0", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC1", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC2", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC3", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC4", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC5", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC6", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC7", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC8", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC9", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC10", "VA SWR_INPUT" },
+	{ "VA SMIC MUX2", "SWR_MIC11", "VA SWR_INPUT" },
+	{ "VA DEC3 MUX", "SWR_MIC", "VA SMIC MUX3" },
+	{ "VA SMIC MUX3", "SWR_MIC0", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC1", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC2", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC3", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC4", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC5", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC6", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC7", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC8", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC9", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC10", "VA SWR_INPUT" },
+	{ "VA SMIC MUX3", "SWR_MIC11", "VA SWR_INPUT" },
+};
+
+static const struct snd_soc_dapm_widget va_macro_micb_supply =
+	SND_SOC_DAPM_REGULATOR_SUPPLY("vdd-micb", 0, 0);
+
 static int va_macro_component_probe(struct snd_soc_component *component)
 {
 	struct va_macro *va = snd_soc_component_get_drvdata(component);
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+	int ret;
 
+	/* Boards without an external VA mic bias supply need no regulator. */
+	if (device_property_present(component->dev, "vdd-micb-supply")) {
+		ret = snd_soc_dapm_new_controls(dapm, &va_macro_micb_supply, 1);
+		if (ret)
+			return ret;
+	}
+
+	if (va->bolero2) {
+		va->tx_provider = lpass_tx_macro_bolero2_get(component);
+		if (IS_ERR(va->tx_provider)) {
+			ret = PTR_ERR(va->tx_provider);
+
+			va->tx_provider = NULL;
+			return dev_err_probe(va->dev, ret,
+					     "Bolero 2.0 requires TX on the same card\n");
+		}
+		ret = snd_soc_dapm_new_controls(dapm, va_bolero2_widgets,
+						ARRAY_SIZE(va_bolero2_widgets));
+		if (ret)
+			goto err_provider;
+		ret = snd_soc_dapm_add_routes(dapm, va_bolero2_routes,
+					      ARRAY_SIZE(va_bolero2_routes));
+		if (ret)
+			goto err_provider;
+	}
 	snd_soc_component_init_regmap(component, va->regmap);
+	if (va->bolero2) {
+		/* Last fallible probe step: remove is not called after failed probe. */
+		ret = lpass_tx_macro_bolero2_dmic_register(va->tx_provider, component,
+							   &va_native_dmic_ops, va);
+		if (ret)
+			goto err_provider;
+	}
 
 	return 0;
+err_provider:
+	va->tx_provider = NULL;
+	return ret;
+}
+
+static void va_macro_component_remove(struct snd_soc_component *component)
+{
+	struct va_macro *va = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	/* Drain the synchronous TX callback before regmap/clock devres can go. */
+	if (va->bolero2) {
+		ret = lpass_tx_macro_bolero2_dmic_unregister(va->tx_provider, va);
+		if (ret)
+			dev_err(va->dev, "native DMIC shutdown failed: %d\n", ret);
+	}
+
+	/* DAPM has stopped. TX removes last and retries retained supply/mic
+	 * votes if this release fails; it owns the corresponding PM reference.
+	 */
+	if (va->dapm_mclk_held || va->dapm_pm_held) {
+		if (va->bolero2) {
+			ret = lpass_tx_macro_bolero2_supply_set(va->tx_provider, false);
+
+			if (ret)
+				dev_err(va->dev, "VA supply release failed: %d\n", ret);
+		} else {
+			clk_disable_unprepare(va->fsgen);
+			ret = 0;
+		}
+		if (!ret)
+			va->dapm_mclk_held = false;
+	}
+	if (va->dapm_pm_held && !va->dapm_mclk_held && !ret) {
+		va->dapm_pm_held = false;
+		pm_runtime_mark_last_busy(va->dev);
+		pm_runtime_put_autosuspend(va->dev);
+	}
+	va->tx_provider = NULL;
 }
 
 static const struct snd_soc_component_driver va_macro_component_drv = {
 	.name = "VA MACRO",
 	.probe = va_macro_component_probe,
+	.remove = va_macro_component_remove,
 	.controls = va_macro_snd_controls,
 	.num_controls = ARRAY_SIZE(va_macro_snd_controls),
 	.dapm_widgets = va_macro_dapm_widgets,
@@ -1342,6 +1856,9 @@ static int fsgen_gate_enable(struct clk_hw *hw)
 	struct va_macro *va = to_va_macro(hw);
 	struct regmap *regmap = va->regmap;
 	int ret;
+
+	if (va->bolero2)
+		return va_bolero2_fsgen_enable(va);
 
 	if (va->has_swr_master) {
 		ret = clk_prepare_enable(va->mclk);
@@ -1361,6 +1878,14 @@ static void fsgen_gate_disable(struct clk_hw *hw)
 {
 	struct va_macro *va = to_va_macro(hw);
 	struct regmap *regmap = va->regmap;
+
+	if (va->bolero2) {
+		int ret = va_bolero2_fsgen_off(va);
+
+		if (ret)
+			dev_err(va->dev, "FS generator release failed: %d\n", ret);
+		return;
+	}
 
 	if (va->has_swr_master)
 		regmap_update_bits(regmap, CDC_VA_CLK_RST_CTRL_SWR_CONTROL,
@@ -1462,39 +1987,118 @@ undefined_rate:
 	return dmic_sample_rate;
 }
 
-static void va_macro_set_lpass_codec_version(struct va_macro *va)
+static int va_macro_set_lpass_codec_version(struct va_macro *va)
 {
-	int core_id_0 = 0, core_id_1 = 0, core_id_2 = 0;
 	int version = LPASS_CODEC_VERSION_UNKNOWN;
+	u32 maj, min, step;
+	u32 val;
+	int ret;
 
-	regmap_read(va->regmap, CDC_VA_TOP_CSR_CORE_ID_0, &core_id_0);
-	regmap_read(va->regmap, CDC_VA_TOP_CSR_CORE_ID_1, &core_id_1);
-	regmap_read(va->regmap, CDC_VA_TOP_CSR_CORE_ID_2, &core_id_2);
+	ret = regmap_read(va->regmap, CDC_VA_TOP_CSR_CORE_ID_0, &val);
+	if (ret)
+		return ret;
+	maj = FIELD_GET(CORE_ID_0_REV_MAJ, val);
 
-	if ((core_id_0 == 0x01) && (core_id_1 == 0x0F))
+	ret = regmap_read(va->regmap, CDC_VA_TOP_CSR_CORE_ID_1, &val);
+	if (ret)
+		return ret;
+	if (!FIELD_GET(CORE_ID_1_HAS_VAMACRO, val)) {
+		dev_err(va->dev, "This is not a VA macro instance\n");
+		return -ENODEV;
+	}
+
+	ret = regmap_read(va->regmap, CDC_VA_TOP_CSR_CORE_ID_2, &val);
+	if (ret)
+		return ret;
+	min = FIELD_GET(CORE_ID_2_REV_MIN, val);
+	step = FIELD_GET(CORE_ID_2_REV_STEP, val);
+
+	if (maj == 1) {
 		version = LPASS_CODEC_VERSION_2_0;
-	if ((core_id_0 == 0x02) && (core_id_1 == 0x0F) && core_id_2 == 0x01)
-		version = LPASS_CODEC_VERSION_2_0;
-	if ((core_id_0 == 0x02) && (core_id_1 == 0x0E))
-		version = LPASS_CODEC_VERSION_2_1;
-	if ((core_id_0 == 0x02) && (core_id_1 == 0x0F) && (core_id_2 == 0x50 || core_id_2 == 0x51))
-		version = LPASS_CODEC_VERSION_2_5;
-	if ((core_id_0 == 0x02) && (core_id_1 == 0x0F) && (core_id_2 == 0x60 || core_id_2 == 0x61))
-		version = LPASS_CODEC_VERSION_2_6;
-	if ((core_id_0 == 0x02) && (core_id_1 == 0x0F) && (core_id_2 == 0x70 || core_id_2 == 0x71))
-		version = LPASS_CODEC_VERSION_2_7;
-	if ((core_id_0 == 0x02) && (core_id_1 == 0x0F) && (core_id_2 == 0x80 || core_id_2 == 0x81))
-		version = LPASS_CODEC_VERSION_2_8;
-	if ((core_id_0 == 0x02) && (core_id_1 == 0x0F) && (core_id_2 == 0x90 || core_id_2 == 0x91))
-		version = LPASS_CODEC_VERSION_2_9;
+	} else if (maj == 2) {
+		switch (min) {
+		case 0:
+			version = LPASS_CODEC_VERSION_2_0;
+			break;
+		case 5:
+			version = LPASS_CODEC_VERSION_2_5;
+			break;
+		case 6:
+			version = LPASS_CODEC_VERSION_2_6;
+			break;
+		case 7:
+			version = LPASS_CODEC_VERSION_2_7;
+			break;
+		case 8:
+			version = LPASS_CODEC_VERSION_2_8;
+			break;
+		case 9:
+			version = LPASS_CODEC_VERSION_2_9;
+			break;
+		default:
+			break;
+		}
+	}
 
-	if (version == LPASS_CODEC_VERSION_UNKNOWN)
-		dev_warn(va->dev, "Unknown Codec version, ID: %02x / %02x / %02x\n",
-			 core_id_0, core_id_1, core_id_2);
+	if (version == LPASS_CODEC_VERSION_UNKNOWN) {
+		dev_err(va->dev, "VA Macro v%u.%u.%u is not supported\n",
+			maj, min, step);
+		return -EOPNOTSUPP;
+	}
+
+	if (va->bolero2 && version != LPASS_CODEC_VERSION_2_0)
+		return dev_err_probe(va->dev, -ENODEV, "SM8350 requires Bolero 2.0\n");
 
 	lpass_macro_set_codec_version(version);
 
 	dev_dbg(va->dev, "LPASS Codec Version %s\n", lpass_macro_get_codec_version_string(version));
+
+	return 0;
+}
+
+static int va_macro_disable_clocks(struct device *dev)
+{
+	struct va_macro *va = dev_get_drvdata(dev);
+
+	regcache_cache_only(va->regmap, true);
+	regcache_mark_dirty(va->regmap);
+
+	if (va->has_npl_clk)
+		clk_disable_unprepare(va->npl);
+
+	clk_disable_unprepare(va->mclk);
+
+	return 0;
+}
+
+static int va_macro_runtime_suspend(struct device *dev)
+{
+	struct va_macro *va = dev_get_drvdata(dev);
+
+	if (READ_ONCE(va->fsgen_failed) || READ_ONCE(va->dmic_owners) ||
+	    READ_ONCE(va->dmic_failed) || READ_ONCE(va->dapm_pm_held))
+		return -EBUSY;
+	return va_macro_disable_clocks(dev);
+}
+
+static void va_macro_cleanup(void *data)
+{
+	struct va_macro *va = data;
+	struct device *dev = va->dev;
+
+	pm_runtime_disable(dev);
+	if (va->dapm_pm_held) {
+		pm_runtime_put_noidle(dev);
+		va->dapm_pm_held = false;
+	}
+	pm_runtime_dont_use_autosuspend(dev);
+	if (!pm_runtime_status_suspended(dev))
+		va_macro_disable_clocks(dev);
+	pm_runtime_set_suspended(dev);
+
+	clk_disable_unprepare(va->dcodec);
+	clk_disable_unprepare(va->macro);
+	lpass_macro_pds_exit(va->pds);
 }
 
 static int va_macro_probe(struct platform_device *pdev)
@@ -1556,11 +2160,14 @@ static int va_macro_probe(struct platform_device *pdev)
 	dev_set_drvdata(dev, va);
 
 	data = of_device_get_match_data(dev);
+	va->bolero2 = data->bolero2;
 	va->has_swr_master = data->has_swr_master;
 	va->has_npl_clk = data->has_npl_clk;
 
 	/* mclk rate */
-	clk_set_rate(va->mclk, 2 * VA_MACRO_MCLK_FREQ);
+	ret = clk_set_rate(va->mclk, 2 * VA_MACRO_MCLK_FREQ);
+	if (ret)
+		goto err;
 
 	if (va->has_npl_clk) {
 		va->npl = devm_clk_get(dev, "npl");
@@ -1569,7 +2176,9 @@ static int va_macro_probe(struct platform_device *pdev)
 			goto err;
 		}
 
-		clk_set_rate(va->npl, 2 * VA_MACRO_MCLK_FREQ);
+		ret = clk_set_rate(va->npl, 2 * VA_MACRO_MCLK_FREQ);
+		if (ret)
+			goto err;
 	}
 
 	ret = clk_prepare_enable(va->macro);
@@ -1594,10 +2203,14 @@ static int va_macro_probe(struct platform_device *pdev)
 	 * old version of codecs do not have a reliable way to determine the
 	 * version from registers, get them from soc specific data
 	 */
-	if (data->version)
+	if (data->version) {
 		lpass_macro_set_codec_version(data->version);
-	else /* read version from register */
-		va_macro_set_lpass_codec_version(va);
+	} else {
+		/* read version from register */
+		ret = va_macro_set_lpass_codec_version(va);
+		if (ret)
+			goto err_clkout;
+	}
 
 	if (va->has_swr_master) {
 		/* Set default CLK div to 1 */
@@ -1622,30 +2235,45 @@ static int va_macro_probe(struct platform_device *pdev)
 				   CDC_VA_SWR_RESET_MASK, 0x0);
 	}
 
-	ret = devm_snd_soc_register_component(dev, &va_macro_component_drv,
-					      va_macro_dais,
-					      ARRAY_SIZE(va_macro_dais));
+	ret = pm_runtime_set_active(dev);
 	if (ret)
 		goto err_clkout;
 
 	pm_runtime_set_autosuspend_delay(dev, 3000);
 	pm_runtime_use_autosuspend(dev);
-	pm_runtime_mark_last_busy(dev);
-	pm_runtime_set_active(dev);
+	/* Keep the hardware powered until all interfaces are published. */
+	pm_runtime_get_noresume(dev);
 	pm_runtime_enable(dev);
+
+	/* Release the component and clock provider before powering down. */
+	ret = devm_add_action_or_reset(dev, va_macro_cleanup, va);
+	if (ret)
+		goto err_probe_pm;
 
 	ret = va_macro_register_fsgen_output(va);
 	if (ret)
-		goto err_clkout;
+		goto err_probe_pm;
 
 	va->fsgen = devm_clk_hw_get_clk(dev, &va->hw, "fsgen");
 	if (IS_ERR(va->fsgen)) {
 		ret = PTR_ERR(va->fsgen);
-		goto err_clkout;
+		goto err_probe_pm;
 	}
+
+	ret = devm_snd_soc_register_component(dev, &va_macro_component_drv,
+					    va_macro_dais,
+					    ARRAY_SIZE(va_macro_dais));
+	if (ret)
+		goto err_probe_pm;
+
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 
 	return 0;
 
+err_probe_pm:
+	pm_runtime_put_noidle(dev);
+	return ret;
 err_clkout:
 	if (va->has_npl_clk)
 		clk_disable_unprepare(va->npl);
@@ -1659,35 +2287,6 @@ err:
 	lpass_macro_pds_exit(va->pds);
 
 	return ret;
-}
-
-static void va_macro_remove(struct platform_device *pdev)
-{
-	struct va_macro *va = dev_get_drvdata(&pdev->dev);
-
-	if (va->has_npl_clk)
-		clk_disable_unprepare(va->npl);
-
-	clk_disable_unprepare(va->mclk);
-	clk_disable_unprepare(va->dcodec);
-	clk_disable_unprepare(va->macro);
-
-	lpass_macro_pds_exit(va->pds);
-}
-
-static int va_macro_runtime_suspend(struct device *dev)
-{
-	struct va_macro *va = dev_get_drvdata(dev);
-
-	regcache_cache_only(va->regmap, true);
-	regcache_mark_dirty(va->regmap);
-
-	if (va->has_npl_clk)
-		clk_disable_unprepare(va->npl);
-
-	clk_disable_unprepare(va->mclk);
-
-	return 0;
 }
 
 static int va_macro_runtime_resume(struct device *dev)
@@ -1711,7 +2310,14 @@ static int va_macro_runtime_resume(struct device *dev)
 	}
 
 	regcache_cache_only(va->regmap, false);
-	regcache_sync(va->regmap);
+	ret = regcache_sync(va->regmap);
+	if (ret) {
+		regcache_cache_only(va->regmap, true);
+		if (va->has_npl_clk)
+			clk_disable_unprepare(va->npl);
+		clk_disable_unprepare(va->mclk);
+		return ret;
+	}
 
 	return 0;
 }
@@ -1722,8 +2328,10 @@ static const struct dev_pm_ops va_macro_pm_ops = {
 };
 
 static const struct of_device_id va_macro_dt_match[] = {
-	{ .compatible = "qcom,sc7280-lpass-va-macro", .data = &sm8250_va_data },
+	{ .compatible = "qcom,sc7280-lpass-va-macro", .data = &sc7280_va_data },
+	{ .compatible = "qcom,sm6115-lpass-va-macro", .data = &sm8450_va_data },
 	{ .compatible = "qcom,sm8250-lpass-va-macro", .data = &sm8250_va_data },
+	{ .compatible = "qcom,sm8350-lpass-va-macro", .data = &sm8350_va_data },
 	{ .compatible = "qcom,sm8450-lpass-va-macro", .data = &sm8450_va_data },
 	{ .compatible = "qcom,sm8550-lpass-va-macro", .data = &sm8550_va_data },
 	{ .compatible = "qcom,sc8280xp-lpass-va-macro", .data = &sm8450_va_data },
@@ -1739,7 +2347,6 @@ static struct platform_driver va_macro_driver = {
 		.pm = pm_ptr(&va_macro_pm_ops),
 	},
 	.probe = va_macro_probe,
-	.remove = va_macro_remove,
 };
 
 module_platform_driver(va_macro_driver);

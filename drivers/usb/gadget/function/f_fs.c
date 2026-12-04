@@ -24,6 +24,8 @@
 #include <linux/hid.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/pm_wakeup.h>
 #include <linux/scatterlist.h>
 #include <linux/sched/signal.h>
 #include <linux/uio.h>
@@ -48,6 +50,7 @@
 #define MAX_ALT_SETTINGS	2		  /* Allow up to 2 alt settings to be set. */
 
 #define DMABUF_ENQUEUE_TIMEOUT_MS 5000
+#define MARTINI_ADB_IDLE_GRACE_MS 30000
 
 MODULE_IMPORT_NS("DMA_BUF");
 
@@ -743,6 +746,9 @@ static void ffs_epfile_io_complete(struct usb_ep *_ep, struct usb_request *req)
 	else
 		io_data->status = req->actual;
 
+	if (!req->status && req->actual)
+		__pm_wakeup_event(io_data->ffs->adb_wakeup, MARTINI_ADB_IDLE_GRACE_MS);
+
 	complete(&io_data->done);
 }
 
@@ -881,6 +887,8 @@ static void ffs_epfile_async_io_complete(struct usb_ep *_ep,
 	struct ffs_data *ffs = io_data->ffs;
 
 	io_data->status = req->status ? req->status : req->actual;
+	if (!req->status && req->actual)
+		__pm_wakeup_event(ffs->adb_wakeup, MARTINI_ADB_IDLE_GRACE_MS);
 
 	INIT_WORK(&io_data->work, ffs_user_copy_worker);
 	queue_work(ffs->io_completion_wq, &io_data->work);
@@ -1108,6 +1116,7 @@ static ssize_t ffs_epfile_io(struct file *file, struct ffs_io_data *io_data)
 
 		io_data->buf = data;
 
+		io_data->ffs = epfile->ffs;
 		init_completion(&io_data->done);
 		req->context  = io_data;
 		req->complete = ffs_epfile_io_complete;
@@ -2135,6 +2144,7 @@ static void ffs_data_put(struct ffs_data *ffs)
 		       swait_active(&ffs->ep0req_completion.wait) ||
 		       waitqueue_active(&ffs->wait));
 		destroy_workqueue(ffs->io_completion_wq);
+		wakeup_source_unregister(ffs->adb_wakeup);
 		kfree(ffs->dev_name);
 		kfree(ffs);
 	}
@@ -2193,6 +2203,16 @@ static struct ffs_data *ffs_data_new(const char *dev_name)
 	init_waitqueue_head(&ffs->ev.waitq);
 	init_waitqueue_head(&ffs->wait);
 	init_completion(&ffs->ep0req_completion);
+
+	/* Keep the wakeup source alive for all transfers on this mount. */
+	if (of_machine_is_compatible("oneplus,martini") && !strcmp(dev_name, "adb")) {
+		ffs->adb_wakeup = wakeup_source_register(NULL, "martini-adb-usb");
+		if (!ffs->adb_wakeup)
+			pr_warn("martini-adb-usb: could not register wakeup source\n");
+		else
+			pr_info("martini-adb-usb: %u ms activity grace\n",
+				MARTINI_ADB_IDLE_GRACE_MS);
+	}
 
 	/* XXX REVISIT need to update it in some places, or do we? */
 	ffs->ev.can_stall = 1;
@@ -2384,6 +2404,7 @@ static void ffs_func_eps_disable(struct ffs_function *func)
 			++epfile;
 		}
 	}
+	__pm_relax(func->ffs->adb_wakeup);
 	spin_unlock_irqrestore(&func->ffs->eps_lock, flags);
 }
 
@@ -3749,6 +3770,7 @@ static int ffs_func_set_alt(struct usb_function *f,
 	ffs->func = func;
 	ret = ffs_func_eps_enable(func);
 	if (ret >= 0) {
+		__pm_wakeup_event(ffs->adb_wakeup, MARTINI_ADB_IDLE_GRACE_MS);
 		ffs_event_add(ffs, FUNCTIONFS_ENABLE);
 		func->cur_alt[interface] = alt;
 	}

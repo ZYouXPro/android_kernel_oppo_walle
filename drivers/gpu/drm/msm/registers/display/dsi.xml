@@ -233,6 +233,10 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 		<bitfield name="TE" pos="31" type="boolean"/>
 	</reg32>
 	<reg32 offset="0x0008c" name="TRIG_DMA"/>
+	<reg32 offset="0x0009c" name="MISR_CMD_CTRL">
+		<bitfield name="ENABLE" pos="28" type="boolean"/>
+	</reg32>
+	<reg32 offset="0x00130" name="MISR_CMD_MDP0_32BIT"/>
 	<reg32 offset="0x000b0" name="DLN0_PHY_ERR">
 		<bitfield name="DLN0_ERR_ESC" pos="0" type="boolean"/>
 		<bitfield name="DLN0_ERR_SYNC_ESC" pos="4" type="boolean"/>

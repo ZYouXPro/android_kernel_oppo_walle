@@ -863,6 +863,10 @@ int qca_uart_setup(struct hci_dev *hdev, uint8_t baudrate,
 	}
 
 	err = qca_download_firmware(hdev, &config, soc_type, rom_ver);
+	if (err == -ENOENT || err == -EAGAIN) {
+		bt_dev_warn(hdev, "QCA patch unavailable (%d), using ROM firmware\n", err);
+		return qca_send_reset(hdev);
+	}
 	if (err < 0) {
 		bt_dev_err(hdev, "QCA Failed to download patch (%d)", err);
 		return err;

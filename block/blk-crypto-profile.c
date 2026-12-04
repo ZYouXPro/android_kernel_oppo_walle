@@ -230,6 +230,24 @@ unsigned int blk_crypto_keyslot_index(struct blk_crypto_keyslot *slot)
 EXPORT_SYMBOL_GPL(blk_crypto_keyslot_index);
 
 /**
+ * blk_crypto_keyslot_matches() - Check a referenced slot's owner and key
+ * @slot: A slot referenced by the caller's request
+ * @profile: The expected, live profile
+ * @key: The key referenced by the request
+ *
+ * Does not acquire or validate the lifetime of @slot and does not prove
+ * hardware residency after reset. The caller retains its slot reference.
+ */
+bool blk_crypto_keyslot_matches(const struct blk_crypto_keyslot *slot,
+				const struct blk_crypto_profile *profile,
+				const struct blk_crypto_key *key)
+{
+	return slot && profile && key && slot->profile == profile &&
+	       atomic_read(&slot->slot_refs) > 0 && READ_ONCE(slot->key) == key;
+}
+EXPORT_SYMBOL_GPL(blk_crypto_keyslot_matches);
+
+/**
  * blk_crypto_get_keyslot() - Get a keyslot for a key, if needed.
  * @profile: the crypto profile of the device the key will be used on
  * @key: the key that will be used
@@ -439,6 +457,85 @@ void blk_crypto_reprogram_all_keys(struct blk_crypto_profile *profile)
 	up_write(&profile->lock);
 }
 EXPORT_SYMBOL_GPL(blk_crypto_reprogram_all_keys);
+
+/*
+ * The caller owns the powered device and excludes hardware I/O and
+ * profile teardown for the whole recovery interval. Do not runtime-resume
+ * here; recovery can itself be running in the runtime resume callback.
+ */
+static int blk_crypto_recover_keyslots(struct blk_crypto_profile *profile,
+				      bool clear)
+{
+	unsigned int slot;
+	int err = 0;
+
+	if (!profile)
+		return -EINVAL;
+	if (!profile->num_slots)
+		return -EOPNOTSUPP;
+	if (!profile->slots ||
+	    (clear ? !profile->ll_ops.keyslot_evict : !profile->ll_ops.keyslot_program))
+		return -EINVAL;
+
+	down_write(&profile->lock);
+	/* Validate the complete cache before any hardware operation. */
+	for (slot = 0; slot < profile->num_slots; slot++) {
+		const struct blk_crypto_keyslot *cached = &profile->slots[slot];
+		int refs = atomic_read(&cached->slot_refs);
+
+		if (clear && (cached->key || refs)) {
+			err = -EBUSY;
+			goto unlock;
+		}
+		if (!clear && !cached->key && refs) {
+			err = -EPROTO;
+			goto unlock;
+		}
+	}
+	for (slot = 0; slot < profile->num_slots; slot++) {
+		const struct blk_crypto_key *key = profile->slots[slot].key;
+
+		if (clear)
+			err = profile->ll_ops.keyslot_evict(profile, NULL, slot);
+		else if (key)
+			err = profile->ll_ops.keyslot_program(profile, key, slot);
+		if (err)
+			break;
+	}
+unlock:
+	up_write(&profile->lock);
+	return err > 0 ? -EPROTO : err;
+}
+
+/**
+ * blk_crypto_clear_all_keyslots_checked() - Clear an unpublished device's slots
+ * @profile: Initialized profile, with no software keys or slot references
+ *
+ * Process context. Requires a powered device and the profile write lock not
+ * held. The driver must keep the profile unpublished and I/O excluded until
+ * all slots were cleared. Stops on the first error; no rollback is attempted.
+ */
+int blk_crypto_clear_all_keyslots_checked(struct blk_crypto_profile *profile)
+{
+	return blk_crypto_recover_keyslots(profile, true);
+}
+EXPORT_SYMBOL_GPL(blk_crypto_clear_all_keyslots_checked);
+
+/**
+ * blk_crypto_reprogram_all_keys_checked() - Restore slots after hardware reset
+ * @profile: Initialized profile of the device being recovered
+ *
+ * Process context. Requires a powered device and the profile write lock not
+ * held. The driver must exclude dispatch and drain hardware I/O before reset,
+ * and must not allow encrypted I/O until all cached keys were restored.
+ * Queued requests may still hold software slot references. Preserve the
+ * cache and these references even on failure; no rollback is attempted.
+ */
+int blk_crypto_reprogram_all_keys_checked(struct blk_crypto_profile *profile)
+{
+	return blk_crypto_recover_keyslots(profile, false);
+}
+EXPORT_SYMBOL_GPL(blk_crypto_reprogram_all_keys_checked);
 
 void blk_crypto_profile_destroy(struct blk_crypto_profile *profile)
 {

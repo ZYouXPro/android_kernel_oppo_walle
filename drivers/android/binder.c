@@ -4980,6 +4980,8 @@ err:
 	return ret;
 }
 
+void martini_hal_binder(pid_t sender, const char *context, u32 code);
+
 static int binder_thread_read(struct binder_proc *proc,
 			      struct binder_thread *thread,
 			      binder_uintptr_t binder_buffer, size_t size,
@@ -5385,6 +5387,9 @@ skip:
 		ptr += trsize;
 
 		trace_binder_transaction_received(t);
+		if (t->buffer->target_node &&
+		    t->buffer->target_node == READ_ONCE(proc->context->binder_context_mgr_node))
+			martini_hal_binder(t->from_pid, proc->context->name, t->code);
 		trace_android_vh_binder_transaction_received(t, proc, thread, cmd);
 		binder_stat_br(proc, thread, cmd);
 		binder_debug(BINDER_DEBUG_TRANSACTION,

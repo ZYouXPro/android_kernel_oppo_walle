@@ -3,10 +3,14 @@
 
 #include <linux/cleanup.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/sort.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <linux/clk.h>
 #include <sound/soc.h>
 #include <sound/pcm.h>
@@ -625,6 +629,8 @@ enum {
 	RX_MACRO_AIF3_PB,
 	RX_MACRO_AIF4_PB,
 	RX_MACRO_AIF_ECHO,
+	/* Append without changing existing DT DAI indices. */
+	RX_MACRO_AIF6_PB,
 	RX_MACRO_MAX_DAIS,
 };
 
@@ -635,6 +641,19 @@ enum {
 	RX_MACRO_MAX_AIF_CAP_DAIS
 };
 
+struct rx_macro_data {
+	unsigned long flags;
+	bool bolero2;
+};
+
+struct rx_swr_clock {
+	bool failed;
+	bool mclk_held;
+	bool core_held;
+	bool reset_pending;
+	struct rx_swr_recovery *recovery;
+};
+
 struct rx_macro {
 	struct device *dev;
 	int comp_enabled[RX_MACRO_COMP_MAX];
@@ -643,6 +662,14 @@ struct rx_macro {
 	int rx_port_value[RX_MACRO_PORTS_MAX];
 	u16 prim_int_users[INTERP_MAX];
 	int rx_mclk_users;
+	struct mutex mclk_lock; /* Protects internal MCLK votes and failures. */
+	bool mclk_failed;
+	bool dapm_mclk_held;
+	bool dapm_mclk_requested;
+	/* Failed POST_PMD still owes this DAPM clock reference. */
+	bool dapm_mclk_release_pending;
+	bool bolero2;
+	struct rx_swr_clock swr;
 	int clsh_users;
 	int rx_mclk_cnt;
 	enum lpass_codec_version codec_version;
@@ -667,6 +694,8 @@ struct rx_macro {
 	struct clk *fsgen;
 	struct clk_hw hw;
 };
+
+static int rx_macro_dapm_mclk_get(struct rx_macro *rx);
 #define to_rx_macro(_hw) container_of(_hw, struct rx_macro, hw)
 
 struct wcd_iir_filter_ctl {
@@ -1682,7 +1711,7 @@ static const struct regmap_config rx_regmap_config = {
 static int rx_macro_int_dem_inp_mux_put(struct snd_kcontrol *kcontrol,
 					struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_widget(kcontrol);
+	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_to_widget(kcontrol);
 	struct snd_soc_component *component = snd_soc_dapm_to_component(widget->dapm);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
@@ -1799,12 +1828,21 @@ static int rx_macro_set_mix_interpolator_rate(struct snd_soc_dai *dai,
 static int rx_macro_set_interpolator_rate(struct snd_soc_dai *dai,
 					  u32 sample_rate)
 {
+	struct rx_macro *rx = snd_soc_component_get_drvdata(dai->component);
 	int rate_val = 0;
 	int i, ret;
 
-	for (i = 0; i < ARRAY_SIZE(sr_val_tbl); i++)
-		if (sample_rate == sr_val_tbl[i].sample_rate)
+	/* DPCM backends must not bypass the normal-rate-only SM8350 contract. */
+	if (rx->bolero2 && sample_rate % 8000)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(sr_val_tbl); i++) {
+		if (sample_rate == sr_val_tbl[i].sample_rate) {
 			rate_val = sr_val_tbl[i].rate_val;
+			break;
+		}
+	}
+	if (i == ARRAY_SIZE(sr_val_tbl))
+		return -EINVAL;
 
 	ret = rx_macro_set_prim_interpolator_rate(dai, rate_val, sample_rate);
 	if (ret)
@@ -1825,6 +1863,14 @@ static int rx_macro_hw_params(struct snd_pcm_substream *substream,
 
 	switch (substream->stream) {
 	case SNDRV_PCM_STREAM_PLAYBACK:
+		if (dai->id == RX_MACRO_AIF6_PB) {
+			if (params_rate(params) != 48000 || params_width(params) != 16 ||
+			    params_channels(params) != 1)
+				return -EINVAL;
+			/* PCM_OUT bypasses the audio interpolators and RX input muxes. */
+			rx->bit_width[dai->id] = 16;
+			return 0;
+		}
 		ret = rx_macro_set_interpolator_rate(dai, params_rate(params));
 		if (ret) {
 			dev_err(component->dev, "%s: cannot set sample rate: %u\n",
@@ -1848,6 +1894,10 @@ static int rx_macro_get_channel_map(const struct snd_soc_dai *dai,
 	u16 val, mask = 0, cnt = 0, temp;
 
 	switch (dai->id) {
+	case RX_MACRO_AIF6_PB:
+		*rx_slot = BIT(0);
+		*rx_num = 1;
+		break;
 	case RX_MACRO_AIF1_PB:
 	case RX_MACRO_AIF2_PB:
 	case RX_MACRO_AIF3_PB:
@@ -1905,52 +1955,87 @@ static int rx_macro_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 {
 	struct snd_soc_component *component = dai->component;
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
-	uint16_t j, reg, mix_reg, dsm_reg;
-	u16 int_mux_cfg0, int_mux_cfg1;
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+	u32 port, j, reg, mix_reg, int_mux_cfg0, int_mux_cfg1;
+	u32 mask, val;
 	u8 int_mux_cfg0_val, int_mux_cfg1_val;
+	int ret;
 
-	switch (dai->id) {
-	case RX_MACRO_AIF1_PB:
-	case RX_MACRO_AIF2_PB:
-	case RX_MACRO_AIF3_PB:
-	case RX_MACRO_AIF4_PB:
-		for (j = 0; j < INTERP_MAX; j++) {
-			reg = CDC_RX_RXn_RX_PATH_CTL(rx, j);
-			mix_reg = CDC_RX_RXn_RX_PATH_MIX_CTL(rx, j);
-			dsm_reg = CDC_RX_RXn_RX_PATH_DSM_CTL(rx, j);
+	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return 0;
+	if (!mute) {
+		/* DAPM logs event failures without retrying a powered widget. */
+		snd_soc_dapm_mutex_lock(dapm);
+		ret = rx->dapm_mclk_requested ? rx_macro_dapm_mclk_get(rx) : -EIO;
+		snd_soc_dapm_mutex_unlock(dapm);
+		if (ret)
+			return ret;
+	}
+	if (dai->id == RX_MACRO_AIF6_PB)
+		return 0;
 
-			if (mute) {
-				snd_soc_component_update_bits(component, reg,
-							      CDC_RX_PATH_PGA_MUTE_MASK,
-							      CDC_RX_PATH_PGA_MUTE_ENABLE);
-				snd_soc_component_update_bits(component, mix_reg,
-							      CDC_RX_PATH_PGA_MUTE_MASK,
-							      CDC_RX_PATH_PGA_MUTE_ENABLE);
-			} else {
-				snd_soc_component_update_bits(component, reg,
-							      CDC_RX_PATH_PGA_MUTE_MASK, 0x0);
-				snd_soc_component_update_bits(component, mix_reg,
-							      CDC_RX_PATH_PGA_MUTE_MASK, 0x0);
+	for (j = 0; j < INTERP_MAX; j++) {
+		reg = CDC_RX_RXn_RX_PATH_CTL(rx, j);
+		mix_reg = CDC_RX_RXn_RX_PATH_MIX_CTL(rx, j);
+
+		mask = CDC_RX_PATH_PGA_MUTE_MASK;
+		val = 0;
+		if (mute)
+			val |= CDC_RX_PATH_PGA_MUTE_ENABLE;
+		if (rx->main_clk_users[j] > 0) {
+			mask |= CDC_RX_PATH_CLK_EN_MASK;
+			val |= CDC_RX_PATH_CLK_ENABLE;
+		}
+
+		int_mux_cfg0 = CDC_RX_INP_MUX_RX_INT0_CFG0 + j * 8;
+		int_mux_cfg1 = int_mux_cfg0 + 4;
+		int_mux_cfg0_val = snd_soc_component_read(component, int_mux_cfg0);
+		int_mux_cfg1_val = snd_soc_component_read(component, int_mux_cfg1);
+
+		for_each_set_bit(port, &rx->active_ch_mask[dai->id], RX_MACRO_PORTS_MAX) {
+			if (((int_mux_cfg0_val & 0x0f) == port + INTn_1_INP_SEL_RX0) ||
+			    ((int_mux_cfg0_val >> 4) == port + INTn_1_INP_SEL_RX0) ||
+			    ((int_mux_cfg1_val >> 4) == port + INTn_1_INP_SEL_RX0)) {
+				snd_soc_component_update_bits(component, reg, mask, val);
 			}
 
-			int_mux_cfg0 = CDC_RX_INP_MUX_RX_INT0_CFG0 + j * 8;
-			int_mux_cfg1 = int_mux_cfg0 + 4;
-			int_mux_cfg0_val = snd_soc_component_read(component, int_mux_cfg0);
-			int_mux_cfg1_val = snd_soc_component_read(component, int_mux_cfg1);
-
-			if (snd_soc_component_read(component, dsm_reg) & 0x01) {
-				if (int_mux_cfg0_val || (int_mux_cfg1_val & 0xF0))
-					snd_soc_component_update_bits(component, reg, 0x20, 0x20);
-				if (int_mux_cfg1_val & 0x0F) {
-					snd_soc_component_update_bits(component, reg, 0x20, 0x20);
-					snd_soc_component_update_bits(component, mix_reg, 0x20,
-								      0x20);
+			if ((int_mux_cfg1_val & 0x0f) == port + INTn_2_INP_SEL_RX0) {
+				snd_soc_component_update_bits(component, mix_reg, mask, val);
+				/* main clock needs to be enabled for mix to be useful: */
+				if (rx->main_clk_users[j] > 0) {
+					snd_soc_component_update_bits(component, reg,
+								      CDC_RX_PATH_CLK_EN_MASK,
+								      CDC_RX_PATH_CLK_ENABLE);
 				}
 			}
 		}
+	}
+	return 0;
+}
+
+static int rx_macro_trigger(struct snd_pcm_substream *substream, int cmd,
+			    struct snd_soc_dai *dai)
+{
+	struct rx_macro *rx = snd_soc_component_get_drvdata(dai->component);
+
+	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return 0;
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		/* Trigger may be atomic: retry I/O in prepare/unmute, never here. */
+		if (!READ_ONCE(rx->dapm_mclk_requested) ||
+		    !READ_ONCE(rx->dapm_mclk_held) ||
+		    READ_ONCE(rx->dapm_mclk_release_pending) || READ_ONCE(rx->mclk_failed))
+			return -EIO;
+		break;
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
 		break;
 	default:
-		break;
+		return -EINVAL;
 	}
 	return 0;
 }
@@ -1959,6 +2044,7 @@ static const struct snd_soc_dai_ops rx_macro_dai_ops = {
 	.hw_params = rx_macro_hw_params,
 	.get_channel_map = rx_macro_get_channel_map,
 	.mute_stream = rx_macro_digital_mute,
+	.trigger = rx_macro_trigger,
 };
 
 static struct snd_soc_dai_driver rx_macro_dai[] = {
@@ -2032,46 +2118,176 @@ static struct snd_soc_dai_driver rx_macro_dai[] = {
 		},
 		.ops = &rx_macro_dai_ops,
 	},
+	{
+		.name = "rx_macro_rx6",
+		.id = RX_MACRO_AIF6_PB,
+		.playback = {
+			.stream_name = "RX_MACRO_AIF6 Playback",
+			.rates = SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+			.channels_min = 1,
+			.channels_max = 1,
+		},
+		.ops = &rx_macro_dai_ops,
+	},
 };
 
-static void rx_macro_mclk_enable(struct rx_macro *rx, bool mclk_enable)
+/* DAPM and the SoundWire CCF provider share this counter. Never call CCF
+ * or runtime PM with mclk_lock held.
+ */
+static int rx_macro_mclk_off(struct rx_macro *rx)
 {
-	struct regmap *regmap = rx->regmap;
+	int ret, err;
 
-	if (mclk_enable) {
-		if (rx->rx_mclk_users == 0) {
-			regmap_update_bits(regmap, CDC_RX_CLK_RST_CTRL_MCLK_CONTROL,
-					   CDC_RX_CLK_MCLK_EN_MASK |
-					   CDC_RX_CLK_MCLK2_EN_MASK,
-					   CDC_RX_CLK_MCLK_ENABLE |
-					   CDC_RX_CLK_MCLK2_ENABLE);
-			regmap_update_bits(regmap, CDC_RX_CLK_RST_CTRL_FS_CNT_CONTROL,
-					   CDC_RX_FS_MCLK_CNT_CLR_MASK, 0x00);
-			regmap_update_bits(regmap, CDC_RX_CLK_RST_CTRL_FS_CNT_CONTROL,
-					   CDC_RX_FS_MCLK_CNT_EN_MASK,
-					   CDC_RX_FS_MCLK_CNT_ENABLE);
-			regcache_mark_dirty(regmap);
-			regcache_sync(regmap);
-		}
-		rx->rx_mclk_users++;
+	lockdep_assert_held(&rx->mclk_lock);
+	ret = regmap_write_bits_readback(rx->regmap, CDC_RX_CLK_RST_CTRL_FS_CNT_CONTROL,
+					 CDC_RX_FS_MCLK_CNT_EN_MASK, 0);
+	err = regmap_write_bits_hw(rx->regmap, CDC_RX_CLK_RST_CTRL_FS_CNT_CONTROL,
+				   CDC_RX_FS_MCLK_CNT_CLR_MASK, CDC_RX_FS_MCLK_CNT_CLR);
+	if (!ret)
+		ret = err;
+	if (rx->bolero2) {
+		err = regmap_write_bits_readback(rx->regmap, CDC_RX_CLK_RST_CTRL_MCLK_CONTROL,
+						 CDC_RX_CLK_MCLK2_EN_MASK, 0);
+		if (!ret)
+			ret = err;
+		err = regmap_write_bits_readback(rx->regmap, CDC_RX_CLK_RST_CTRL_MCLK_CONTROL,
+						 CDC_RX_CLK_MCLK_EN_MASK, 0);
 	} else {
-		if (rx->rx_mclk_users <= 0) {
-			dev_err(rx->dev, "%s: clock already disabled\n", __func__);
-			rx->rx_mclk_users = 0;
-			return;
-		}
-		rx->rx_mclk_users--;
-		if (rx->rx_mclk_users == 0) {
-			regmap_update_bits(regmap, CDC_RX_CLK_RST_CTRL_FS_CNT_CONTROL,
-					   CDC_RX_FS_MCLK_CNT_EN_MASK, 0x0);
-			regmap_update_bits(regmap, CDC_RX_CLK_RST_CTRL_FS_CNT_CONTROL,
-					   CDC_RX_FS_MCLK_CNT_CLR_MASK,
-					   CDC_RX_FS_MCLK_CNT_CLR);
-			regmap_update_bits(regmap, CDC_RX_CLK_RST_CTRL_MCLK_CONTROL,
-					   CDC_RX_CLK_MCLK_EN_MASK |
-					   CDC_RX_CLK_MCLK2_EN_MASK, 0x0);
-		}
+		err = regmap_write_bits_readback(rx->regmap, CDC_RX_CLK_RST_CTRL_MCLK_CONTROL,
+						 CDC_RX_CLK_MCLK_EN_MASK |
+						 CDC_RX_CLK_MCLK2_EN_MASK, 0);
 	}
+	ret = ret ? ret : err;
+	rx->mclk_failed = ret != 0;
+	if (!ret)
+		rx->rx_mclk_users = 0;
+	return ret;
+}
+
+/* Retry an incomplete first acquisition, never another user's live clock. */
+static int rx_macro_mclk_recover(struct rx_macro *rx)
+{
+	int ret = 0;
+
+	mutex_lock(&rx->mclk_lock);
+	if (rx->mclk_failed)
+		ret = rx->rx_mclk_users ? -EIO : rx_macro_mclk_off(rx);
+	mutex_unlock(&rx->mclk_lock);
+	return ret;
+}
+
+static int rx_macro_mclk_enable(struct rx_macro *rx, bool enable)
+{
+	struct regmap *map = rx->regmap;
+	int ret = 0;
+
+	mutex_lock(&rx->mclk_lock);
+	if (!enable) {
+		if (!rx->rx_mclk_users) {
+			ret = -EINVAL;
+		} else if (rx->rx_mclk_users > 1) {
+			rx->rx_mclk_users--;
+		} else {
+			ret = rx_macro_mclk_off(rx);
+			if (ret)
+				rx->mclk_failed = true;
+			else
+				rx->rx_mclk_users = 0;
+		}
+		goto out;
+	}
+	if (rx->mclk_failed) {
+		ret = rx->rx_mclk_users ? -EIO : rx_macro_mclk_off(rx);
+		if (ret)
+			goto out;
+	}
+	if (rx->rx_mclk_users)
+		goto acquired;
+
+	if (rx->bolero2) {
+		/* Stock Bolero 2.0 restores RX before enabling MCLK, then MCLK2. */
+		regcache_mark_dirty(map);
+		ret = regcache_sync(map);
+		if (ret)
+			goto rollback;
+		ret = regmap_write_bits(map, CDC_RX_CLK_RST_CTRL_MCLK_CONTROL,
+					CDC_RX_CLK_MCLK_EN_MASK, CDC_RX_CLK_MCLK_ENABLE);
+		if (ret)
+			goto rollback;
+		ret = regmap_write_bits(map, CDC_RX_CLK_RST_CTRL_MCLK_CONTROL,
+					CDC_RX_CLK_MCLK2_EN_MASK, CDC_RX_CLK_MCLK2_ENABLE);
+	} else {
+		ret = regmap_write_bits(map, CDC_RX_CLK_RST_CTRL_MCLK_CONTROL,
+					CDC_RX_CLK_MCLK_EN_MASK | CDC_RX_CLK_MCLK2_EN_MASK,
+					CDC_RX_CLK_MCLK_ENABLE | CDC_RX_CLK_MCLK2_ENABLE);
+	}
+	if (ret)
+		goto rollback;
+	ret = regmap_write_bits(map, CDC_RX_CLK_RST_CTRL_FS_CNT_CONTROL,
+				CDC_RX_FS_MCLK_CNT_CLR_MASK, 0);
+	if (ret)
+		goto rollback;
+	ret = regmap_write_bits(map, CDC_RX_CLK_RST_CTRL_FS_CNT_CONTROL,
+				CDC_RX_FS_MCLK_CNT_EN_MASK, CDC_RX_FS_MCLK_CNT_ENABLE);
+	if (ret)
+		goto rollback;
+	if (!rx->bolero2) {
+		regcache_mark_dirty(map);
+		ret = regcache_sync(map);
+		if (ret)
+			goto rollback;
+	}
+acquired:
+	rx->rx_mclk_users++;
+	goto out;
+rollback:
+	/* Force all off writes, including after a write with uncertain completion. */
+	rx->mclk_failed = rx_macro_mclk_off(rx) != 0;
+out:
+	mutex_unlock(&rx->mclk_lock);
+	return ret;
+}
+
+static bool rx_macro_mclk_faulted(struct rx_macro *rx)
+{
+	bool failed;
+
+	mutex_lock(&rx->mclk_lock);
+	failed = rx->mclk_failed;
+	mutex_unlock(&rx->mclk_lock);
+	return failed;
+}
+
+/* Card DAPM serialization protects this vote and its release obligation. */
+static int rx_macro_dapm_mclk_put(struct rx_macro *rx)
+{
+	int ret;
+
+	if (!rx->dapm_mclk_held)
+		return 0;
+	ret = rx_macro_mclk_enable(rx, false);
+	WRITE_ONCE(rx->dapm_mclk_release_pending, ret != 0);
+	if (!ret)
+		WRITE_ONCE(rx->dapm_mclk_held, false);
+	return ret;
+}
+
+static int rx_macro_dapm_mclk_get(struct rx_macro *rx)
+{
+	int ret;
+
+	if (rx->dapm_mclk_release_pending) {
+		ret = rx_macro_dapm_mclk_put(rx);
+		if (ret)
+			return ret;
+	}
+	if (rx->dapm_mclk_held)
+		return 0;
+	ret = rx_macro_mclk_enable(rx, true);
+	if (!ret)
+		WRITE_ONCE(rx->dapm_mclk_held, true);
+	return ret;
 }
 
 static int rx_macro_mclk_event(struct snd_soc_dapm_widget *w,
@@ -2083,10 +2299,12 @@ static int rx_macro_mclk_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		rx_macro_mclk_enable(rx, true);
+		WRITE_ONCE(rx->dapm_mclk_requested, true);
+		ret = rx_macro_dapm_mclk_get(rx);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		rx_macro_mclk_enable(rx, false);
+		WRITE_ONCE(rx->dapm_mclk_requested, false);
+		ret = rx_macro_dapm_mclk_put(rx);
 		break;
 	default:
 		dev_err(component->dev, "%s: invalid DAPM event %d\n", __func__, event);
@@ -2434,8 +2652,7 @@ static void rx_macro_hd2_control(struct snd_soc_component *component,
 static int rx_macro_get_compander(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component =
-				snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	int comp = ((struct soc_mixer_control *) kcontrol->private_value)->shift;
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
@@ -2446,7 +2663,7 @@ static int rx_macro_get_compander(struct snd_kcontrol *kcontrol,
 static int rx_macro_set_compander(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	int comp = ((struct soc_mixer_control *)  kcontrol->private_value)->shift;
 	int value = ucontrol->value.integer.value[0];
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
@@ -2459,7 +2676,7 @@ static int rx_macro_set_compander(struct snd_kcontrol *kcontrol,
 static int rx_macro_mux_get(struct snd_kcontrol *kcontrol,
 			  struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_widget(kcontrol);
+	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_to_widget(kcontrol);
 	struct snd_soc_component *component = snd_soc_dapm_to_component(widget->dapm);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
@@ -2471,7 +2688,7 @@ static int rx_macro_mux_get(struct snd_kcontrol *kcontrol,
 static int rx_macro_mux_put(struct snd_kcontrol *kcontrol,
 			    struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_widget(kcontrol);
+	struct snd_soc_dapm_widget *widget = snd_soc_dapm_kcontrol_to_widget(kcontrol);
 	struct snd_soc_component *component = snd_soc_dapm_to_component(widget->dapm);
 	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
 	struct snd_soc_dapm_update *update = NULL;
@@ -2548,7 +2765,7 @@ static const struct snd_kcontrol_new rx_macro_rx5_mux =
 static int rx_macro_get_ear_mode(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
 	ucontrol->value.integer.value[0] = rx->is_ear_mode_on;
@@ -2558,7 +2775,7 @@ static int rx_macro_get_ear_mode(struct snd_kcontrol *kcontrol,
 static int rx_macro_put_ear_mode(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
 	rx->is_ear_mode_on = (!ucontrol->value.integer.value[0] ? false : true);
@@ -2568,7 +2785,7 @@ static int rx_macro_put_ear_mode(struct snd_kcontrol *kcontrol,
 static int rx_macro_get_hph_hd2_mode(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
 	ucontrol->value.integer.value[0] = rx->hph_hd2_mode;
@@ -2578,7 +2795,7 @@ static int rx_macro_get_hph_hd2_mode(struct snd_kcontrol *kcontrol,
 static int rx_macro_put_hph_hd2_mode(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
 	rx->hph_hd2_mode = ucontrol->value.integer.value[0];
@@ -2588,7 +2805,7 @@ static int rx_macro_put_hph_hd2_mode(struct snd_kcontrol *kcontrol,
 static int rx_macro_get_hph_pwr_mode(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
 	ucontrol->value.enumerated.item[0] = rx->hph_pwr_mode;
@@ -2598,7 +2815,7 @@ static int rx_macro_get_hph_pwr_mode(struct snd_kcontrol *kcontrol,
 static int rx_macro_put_hph_pwr_mode(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
 	rx->hph_pwr_mode = ucontrol->value.enumerated.item[0];
@@ -2608,7 +2825,7 @@ static int rx_macro_put_hph_pwr_mode(struct snd_kcontrol *kcontrol,
 static int rx_macro_soft_clip_enable_get(struct snd_kcontrol *kcontrol,
 					  struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
 	ucontrol->value.integer.value[0] = rx->is_softclip_on;
@@ -2619,7 +2836,7 @@ static int rx_macro_soft_clip_enable_get(struct snd_kcontrol *kcontrol,
 static int rx_macro_soft_clip_enable_put(struct snd_kcontrol *kcontrol,
 					  struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
 	rx->is_softclip_on = ucontrol->value.integer.value[0];
@@ -2630,7 +2847,7 @@ static int rx_macro_soft_clip_enable_put(struct snd_kcontrol *kcontrol,
 static int rx_macro_aux_hpf_mode_get(struct snd_kcontrol *kcontrol,
 					  struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
 	ucontrol->value.integer.value[0] = rx->is_aux_hpf_on;
@@ -2641,7 +2858,7 @@ static int rx_macro_aux_hpf_mode_get(struct snd_kcontrol *kcontrol,
 static int rx_macro_aux_hpf_mode_put(struct snd_kcontrol *kcontrol,
 					  struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 
 	rx->is_aux_hpf_on = ucontrol->value.integer.value[0];
@@ -2930,8 +3147,7 @@ static int rx_macro_put_iir_band_audio_mixer(
 					struct snd_kcontrol *kcontrol,
 					struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component =
-			snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct wcd_iir_filter_ctl *ctl =
 			(struct wcd_iir_filter_ctl *)kcontrol->private_value;
 	struct soc_bytes_ext *params = &ctl->bytes_ext;
@@ -2959,8 +3175,7 @@ static int rx_macro_put_iir_band_audio_mixer(
 static int rx_macro_get_iir_band_audio_mixer(struct snd_kcontrol *kcontrol,
 				    struct snd_ctl_elem_value *ucontrol)
 {
-	struct snd_soc_component *component =
-			snd_soc_kcontrol_component(kcontrol);
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
 	struct wcd_iir_filter_ctl *ctl =
 			(struct wcd_iir_filter_ctl *)kcontrol->private_value;
 	struct soc_bytes_ext *params = &ctl->bytes_ext;
@@ -3159,6 +3374,8 @@ static const struct snd_soc_dapm_widget rx_macro_dapm_widgets[] = {
 
 	SND_SOC_DAPM_AIF_IN("RX AIF4 PB", "RX_MACRO_AIF4 Playback", 0,
 		SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_AIF_IN("RX AIF6 PB", "RX_MACRO_AIF6 Playback", 0,
+			    SND_SOC_NOPM, 0, 0),
 
 	SND_SOC_DAPM_AIF_OUT("RX AIF_ECHO", "RX_AIF_ECHO Capture", 0,
 		SND_SOC_NOPM, 0, 0),
@@ -3286,6 +3503,7 @@ static const struct snd_soc_dapm_widget rx_macro_dapm_widgets[] = {
 	SND_SOC_DAPM_OUTPUT("HPHL_OUT"),
 	SND_SOC_DAPM_OUTPUT("HPHR_OUT"),
 	SND_SOC_DAPM_OUTPUT("AUX_OUT"),
+	SND_SOC_DAPM_OUTPUT("PCM_OUT"),
 
 	SND_SOC_DAPM_INPUT("RX_TX DEC0_INP"),
 	SND_SOC_DAPM_INPUT("RX_TX DEC1_INP"),
@@ -3301,6 +3519,8 @@ static const struct snd_soc_dapm_route rx_audio_map[] = {
 	{"RX AIF2 PB", NULL, "RX_MCLK"},
 	{"RX AIF3 PB", NULL, "RX_MCLK"},
 	{"RX AIF4 PB", NULL, "RX_MCLK"},
+	{"RX AIF6 PB", NULL, "RX_MCLK"},
+	{"PCM_OUT", NULL, "RX AIF6 PB"},
 
 	{"RX_MACRO RX0 MUX", "AIF1_PB", "RX AIF1 PB"},
 	{"RX_MACRO RX1 MUX", "AIF1_PB", "RX AIF1 PB"},
@@ -3612,7 +3832,7 @@ static const struct snd_soc_dapm_route rx_audio_map[] = {
 
 static int rx_macro_component_probe(struct snd_soc_component *component)
 {
-	struct snd_soc_dapm_context *dapm = snd_soc_component_get_dapm(component);
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
 	const struct snd_soc_dapm_widget *widgets;
 	const struct snd_kcontrol_new *controls;
@@ -3621,24 +3841,36 @@ static int rx_macro_component_probe(struct snd_soc_component *component)
 
 	snd_soc_component_init_regmap(component, rx->regmap);
 
-	snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_SEC7(rx, 0),
-				      CDC_RX_DSM_OUT_DELAY_SEL_MASK,
-				      CDC_RX_DSM_OUT_DELAY_TWO_SAMPLE);
-	snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_SEC7(rx, 1),
-				      CDC_RX_DSM_OUT_DELAY_SEL_MASK,
-				      CDC_RX_DSM_OUT_DELAY_TWO_SAMPLE);
-	snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_SEC7(rx, 2),
-				      CDC_RX_DSM_OUT_DELAY_SEL_MASK,
-				      CDC_RX_DSM_OUT_DELAY_TWO_SAMPLE);
-	snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_CFG3(rx, 0),
-				      CDC_RX_DC_COEFF_SEL_MASK,
-				      CDC_RX_DC_COEFF_SEL_TWO);
-	snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_CFG3(rx, 1),
-				      CDC_RX_DC_COEFF_SEL_MASK,
-				      CDC_RX_DC_COEFF_SEL_TWO);
-	snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_CFG3(rx, 2),
-				      CDC_RX_DC_COEFF_SEL_MASK,
-				      CDC_RX_DC_COEFF_SEL_TWO);
+	ret = snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_SEC7(rx, 0),
+					    CDC_RX_DSM_OUT_DELAY_SEL_MASK,
+					    CDC_RX_DSM_OUT_DELAY_TWO_SAMPLE);
+	if (ret < 0)
+		return ret;
+	ret = snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_SEC7(rx, 1),
+					    CDC_RX_DSM_OUT_DELAY_SEL_MASK,
+					    CDC_RX_DSM_OUT_DELAY_TWO_SAMPLE);
+	if (ret < 0)
+		return ret;
+	ret = snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_SEC7(rx, 2),
+					    CDC_RX_DSM_OUT_DELAY_SEL_MASK,
+					    CDC_RX_DSM_OUT_DELAY_TWO_SAMPLE);
+	if (ret < 0)
+		return ret;
+	ret = snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_CFG3(rx, 0),
+					    CDC_RX_DC_COEFF_SEL_MASK,
+					    CDC_RX_DC_COEFF_SEL_TWO);
+	if (ret < 0)
+		return ret;
+	ret = snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_CFG3(rx, 1),
+					    CDC_RX_DC_COEFF_SEL_MASK,
+					    CDC_RX_DC_COEFF_SEL_TWO);
+	if (ret < 0)
+		return ret;
+	ret = snd_soc_component_update_bits(component, CDC_RX_RXn_RX_PATH_CFG3(rx, 2),
+					    CDC_RX_DC_COEFF_SEL_MASK,
+					    CDC_RX_DC_COEFF_SEL_TWO);
+	if (ret < 0)
+		return ret;
 
 	switch (rx->codec_version) {
 	case LPASS_CODEC_VERSION_1_0:
@@ -3673,45 +3905,256 @@ static int rx_macro_component_probe(struct snd_soc_component *component)
 	return snd_soc_dapm_new_controls(dapm, widgets, num_widgets);
 }
 
+/* CCF serializes these callbacks. Keep the macro's functional clocks alive
+ * after an incomplete rollback: unprepare cannot propagate an error to CCF.
+ */
+static int rx_bolero2_swr_gate_off(struct rx_macro *rx)
+{
+	int ret;
+
+	/* Force the write even if a failed transaction updated regcache. */
+	ret = regmap_write_bits_hw(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+				   CDC_RX_SWR_CLK_EN_MASK | CDC_RX_SWR_RESET_MASK, 0);
+	if (ret)
+		return ret;
+	/*
+	 * Only the stable gate bit is read back; reset remains a write command.
+	 * Keep functional clocks until the device confirms that SWR is gated.
+	 */
+	ret = regmap_write_bits_readback(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+					 CDC_RX_SWR_CLK_EN_MASK, 0);
+	return ret;
+}
+
+static int rx_bolero2_swr_release(struct rx_macro *rx)
+{
+	int ret;
+
+	ret = rx_bolero2_swr_gate_off(rx);
+	if (ret)
+		return ret;
+	if (rx->swr.core_held) {
+		ret = rx_macro_mclk_enable(rx, false);
+		if (ret)
+			return ret;
+		rx->swr.core_held = false;
+	}
+	if (rx->swr.mclk_held) {
+		clk_disable_unprepare(rx->mclk);
+		rx->swr.mclk_held = false;
+	}
+	return 0;
+}
+
+static int rx_bolero2_swr_enable(struct rx_macro *rx)
+{
+	int ret;
+
+	/* CCF prepare_count is zero here; internal DAPM peers still own votes. */
+	if (READ_ONCE(rx->swr.failed)) {
+		if (!rx->swr.core_held && rx_macro_mclk_faulted(rx)) {
+			ret = rx_bolero2_swr_gate_off(rx);
+			if (ret)
+				return ret;
+			ret = rx_macro_mclk_recover(rx);
+			if (ret)
+				return ret;
+		}
+		ret = rx_bolero2_swr_release(rx);
+		if (ret)
+			return ret;
+		WRITE_ONCE(rx->swr.failed, false);
+	}
+	if (rx_macro_mclk_faulted(rx))
+		return -EIO;
+	if (rx->swr.core_held)
+		return 0;
+
+	ret = clk_prepare_enable(rx->mclk);
+	if (ret)
+		return ret;
+	rx->swr.mclk_held = true;
+
+	ret = rx_macro_mclk_enable(rx, true);
+	if (ret) {
+		if (rx_macro_mclk_faulted(rx)) {
+			WRITE_ONCE(rx->swr.failed, true);
+		} else {
+			clk_disable_unprepare(rx->mclk);
+			rx->swr.mclk_held = false;
+		}
+		return ret;
+	}
+	rx->swr.core_held = true;
+
+	/* Stock Bolero resets on the first actual SoundWire clock request. */
+	if (rx->swr.reset_pending) {
+		ret = regmap_write_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+					CDC_RX_SWR_RESET_MASK, CDC_RX_SWR_RESET);
+		if (ret)
+			goto rollback;
+	}
+	ret = regmap_write_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+				CDC_RX_SWR_CLK_EN_MASK, CDC_RX_SWR_CLK_EN_MASK);
+	if (ret)
+		goto rollback;
+	if (rx->swr.reset_pending) {
+		ret = regmap_write_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+					CDC_RX_SWR_RESET_MASK, 0);
+		if (ret)
+			goto rollback;
+	}
+	rx->swr.reset_pending = false;
+	return 0;
+
+rollback:
+	if (rx_bolero2_swr_release(rx))
+		WRITE_ONCE(rx->swr.failed, true);
+	return ret;
+}
+
+static void rx_bolero2_swr_disable(struct rx_macro *rx)
+{
+	int ret;
+
+	if (!rx->swr.core_held)
+		return;
+	ret = rx_bolero2_swr_release(rx);
+	if (ret) {
+		WRITE_ONCE(rx->swr.failed, true);
+		dev_err(rx->dev, "SoundWire clock release failed: %d\n", ret);
+	}
+}
+
+static void rx_bolero2_swr_cleanup(struct rx_macro *rx)
+{
+	int ret = 0;
+
+	/* Provider and card are gone. Retry incomplete shutdown while the
+	 * retained functional clocks still allow register access.
+	 */
+	if (rx->swr.core_held) {
+		ret = rx_bolero2_swr_release(rx);
+	} else if (rx->swr.mclk_held && rx_macro_mclk_faulted(rx)) {
+		/* A failed acquisition never created an internal MCLK vote. */
+		mutex_lock(&rx->mclk_lock);
+		ret = rx_macro_mclk_off(rx);
+		mutex_unlock(&rx->mclk_lock);
+	}
+	if (ret)
+		dev_err(rx->dev, "Final SoundWire clock teardown failed: %d\n", ret);
+	/* A terminal device removal cannot retain an unowned CCF reference. */
+	if (rx->swr.mclk_held) {
+		clk_disable_unprepare(rx->mclk);
+		rx->swr.mclk_held = false;
+	}
+}
+
+struct rx_swr_recovery {
+	struct rx_macro *rx;
+	struct delayed_work work;
+	spinlock_t lock;
+	unsigned int delay;
+	bool ready;
+	bool stopping;
+};
+
+static void rx_swr_queue_recovery(struct rx_macro *rx)
+{
+	struct rx_swr_recovery *recovery = rx->swr.recovery;
+	unsigned long flags;
+
+	if (!recovery)
+		return;
+	spin_lock_irqsave(&recovery->lock, flags);
+	if (recovery->ready && !recovery->stopping) {
+		if (READ_ONCE(rx->swr.failed))
+			mod_delayed_work(system_unbound_wq, &recovery->work,
+					 msecs_to_jiffies(recovery->delay));
+		else
+			recovery->delay = 100;
+	}
+	spin_unlock_irqrestore(&recovery->lock, flags);
+}
+
+static void rx_swr_recovery_work(struct work_struct *work)
+{
+	struct rx_swr_recovery *recovery = container_of(to_delayed_work(work),
+						struct rx_swr_recovery, work);
+	struct rx_macro *rx = recovery->rx;
+	unsigned long flags;
+	bool admitted;
+	int ret;
+
+	spin_lock_irqsave(&recovery->lock, flags);
+	admitted = recovery->ready && !recovery->stopping;
+	spin_unlock_irqrestore(&recovery->lock, flags);
+	if (!admitted || !READ_ONCE(rx->swr.failed))
+		return;
+
+	/* Resume suppliers before CCF's prepare_lock. The provider callbacks
+	 * serialize recovery with all real users and retain failed gate votes.
+	 */
+	ret = pm_runtime_resume_and_get(rx->dev);
+	if (ret >= 0) {
+		if (READ_ONCE(rx->swr.failed)) {
+			/* The provider-owned handle does not pin this module to itself.
+			 * Devres drains this work before unregistering rx->hw.
+			 */
+			ret = clk_prepare_enable(rx->hw.clk);
+			if (!ret)
+				clk_disable_unprepare(rx->hw.clk);
+		}
+		pm_runtime_mark_last_busy(rx->dev);
+		pm_runtime_put_autosuspend(rx->dev);
+	}
+	spin_lock_irqsave(&recovery->lock, flags);
+	recovery->delay = READ_ONCE(rx->swr.failed) ?
+		min(recovery->delay * 2, 2000U) : 100;
+	spin_unlock_irqrestore(&recovery->lock, flags);
+	rx_swr_queue_recovery(rx);
+}
+
+static void rx_swr_recovery_stop(void *data)
+{
+	struct rx_swr_recovery *recovery = data;
+	unsigned long flags;
+
+	/* Serialize closure with every possible callback/work requeue. */
+	spin_lock_irqsave(&recovery->lock, flags);
+	recovery->stopping = true;
+	recovery->ready = false;
+	spin_unlock_irqrestore(&recovery->lock, flags);
+	cancel_delayed_work_sync(&recovery->work);
+}
+
 static int swclk_gate_enable(struct clk_hw *hw)
 {
 	struct rx_macro *rx = to_rx_macro(hw);
-	int ret;
+	int ret = rx_bolero2_swr_enable(rx);
 
-	ret = clk_prepare_enable(rx->mclk);
-	if (ret) {
-		dev_err(rx->dev, "unable to prepare mclk\n");
-		return ret;
-	}
-
-	rx_macro_mclk_enable(rx, true);
-
-	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
-			   CDC_RX_SWR_CLK_EN_MASK, 1);
-
-	return 0;
+	rx_swr_queue_recovery(rx);
+	return ret;
 }
 
 static void swclk_gate_disable(struct clk_hw *hw)
 {
 	struct rx_macro *rx = to_rx_macro(hw);
 
-	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL, 
-			   CDC_RX_SWR_CLK_EN_MASK, 0);
-
-	rx_macro_mclk_enable(rx, false);
-	clk_disable_unprepare(rx->mclk);
+	rx_bolero2_swr_disable(rx);
+	rx_swr_queue_recovery(rx);
 }
 
 static int swclk_gate_is_enabled(struct clk_hw *hw)
 {
 	struct rx_macro *rx = to_rx_macro(hw);
-	int ret, val;
+	unsigned int val;
+	int ret;
 
-	regmap_read(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL, &val);
-	ret = val & BIT(0);
-
-	return ret;
+	ret = regmap_read(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL, &val);
+	if (ret)
+		return ret;
+	return val & CDC_RX_SWR_CLK_EN_MASK;
 }
 
 static unsigned long swclk_recalc_rate(struct clk_hw *hw,
@@ -3731,11 +4174,24 @@ static const struct clk_ops swclk_gate_ops = {
 static int rx_macro_register_mclk_output(struct rx_macro *rx)
 {
 	struct device *dev = rx->dev;
+	struct rx_swr_recovery *recovery = NULL;
+	unsigned long flags;
 	const char *parent_clk_name = NULL;
 	const char *clk_name = "lpass-rx-mclk";
 	struct clk_hw *hw;
 	struct clk_init_data init;
 	int ret;
+
+	if (rx->bolero2) {
+		recovery = devm_kzalloc(dev, sizeof(*recovery), GFP_KERNEL);
+		if (!recovery)
+			return -ENOMEM;
+		recovery->rx = rx;
+		recovery->delay = 100;
+		spin_lock_init(&recovery->lock);
+		INIT_DELAYED_WORK(&recovery->work, rx_swr_recovery_work);
+		rx->swr.recovery = recovery;
+	}
 
 	if (rx->npl)
 		parent_clk_name = __clk_get_name(rx->npl);
@@ -3753,12 +4209,51 @@ static int rx_macro_register_mclk_output(struct rx_macro *rx)
 	if (ret)
 		return ret;
 
-	return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, hw);
+	if (recovery) {
+		ret = devm_add_action_or_reset(dev, rx_swr_recovery_stop, recovery);
+		if (ret)
+			return ret;
+	}
+	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, hw);
+	if (ret)
+		return ret;
+	if (recovery) {
+		spin_lock_irqsave(&recovery->lock, flags);
+		recovery->ready = true;
+		spin_unlock_irqrestore(&recovery->lock, flags);
+		rx_swr_queue_recovery(rx);
+	}
+	return 0;
+}
+
+static void rx_macro_component_remove(struct snd_soc_component *component)
+{
+	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	/* The component is withdrawn before its clock provider and PM resources. */
+	WRITE_ONCE(rx->dapm_mclk_requested, false);
+	if (rx->dapm_mclk_held) {
+		ret = pm_runtime_resume_and_get(rx->dev);
+		if (ret >= 0) {
+			ret = rx_macro_dapm_mclk_put(rx);
+			pm_runtime_mark_last_busy(rx->dev);
+			pm_runtime_put_autosuspend(rx->dev);
+		}
+		if (ret < 0) {
+			mutex_lock(&rx->mclk_lock);
+			rx->mclk_failed = true;
+			mutex_unlock(&rx->mclk_lock);
+			dev_err(rx->dev, "DAPM MCLK shutdown failed: %d\n", ret);
+		}
+	}
+	rx->component = NULL;
 }
 
 static const struct snd_soc_component_driver rx_macro_component_drv = {
 	.name = "RX-MACRO",
 	.probe = rx_macro_component_probe,
+	.remove = rx_macro_component_remove,
 	.controls = rx_macro_snd_controls,
 	.num_controls = ARRAY_SIZE(rx_macro_snd_controls),
 	.dapm_widgets = rx_macro_dapm_widgets,
@@ -3767,19 +4262,90 @@ static const struct snd_soc_component_driver rx_macro_component_drv = {
 	.num_dapm_routes = ARRAY_SIZE(rx_audio_map),
 };
 
+static int rx_macro_disable_clocks(struct device *dev)
+{
+	struct rx_macro *rx = dev_get_drvdata(dev);
+
+	regcache_cache_only(rx->regmap, true);
+	regcache_mark_dirty(rx->regmap);
+
+	clk_disable_unprepare(rx->fsgen);
+	clk_disable_unprepare(rx->npl);
+	clk_disable_unprepare(rx->mclk);
+
+	return 0;
+}
+
+static int rx_macro_runtime_suspend(struct device *dev)
+{
+	struct rx_macro *rx = dev_get_drvdata(dev);
+
+	if (READ_ONCE(rx->swr.failed) ||
+	    READ_ONCE(rx->dapm_mclk_release_pending) ||
+	    (READ_ONCE(rx->dapm_mclk_requested) && !READ_ONCE(rx->dapm_mclk_held)) ||
+	    rx_macro_mclk_faulted(rx))
+		return -EBUSY;
+	return rx_macro_disable_clocks(dev);
+}
+
+static void rx_macro_cleanup(void *data)
+{
+	struct rx_macro *rx = data;
+	struct device *dev = rx->dev;
+	int ret;
+
+	/* Devres has already withdrawn the component and clock provider. */
+	pm_runtime_disable(dev);
+	pm_runtime_dont_use_autosuspend(dev);
+	rx_bolero2_swr_cleanup(rx);
+	if (!pm_runtime_status_suspended(dev)) {
+		mutex_lock(&rx->mclk_lock);
+		if (rx->rx_mclk_users || rx->mclk_failed) {
+			ret = rx_macro_mclk_off(rx);
+			if (ret)
+				dev_err(dev, "Final RX MCLK teardown failed: %d\n", ret);
+		}
+		mutex_unlock(&rx->mclk_lock);
+		rx_macro_disable_clocks(dev);
+	}
+	pm_runtime_set_suspended(dev);
+	clk_disable_unprepare(rx->dcodec);
+	clk_disable_unprepare(rx->macro);
+}
+
+static int rx_macro_reg_default_cmp(const void *a, const void *b)
+{
+	const struct reg_default *ra = a;
+	const struct reg_default *rb = b;
+
+	return (ra->reg > rb->reg) - (ra->reg < rb->reg);
+}
+
 static int rx_macro_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	kernel_ulong_t flags;
+	const struct rx_macro_data *data = device_get_match_data(dev);
+	struct snd_soc_dai_driver *dais;
+	unsigned int i;
 	struct rx_macro *rx;
 	void __iomem *base;
 	int ret, def_count;
 
-	flags = (kernel_ulong_t)device_get_match_data(dev);
-
 	rx = devm_kzalloc(dev, sizeof(*rx), GFP_KERNEL);
 	if (!rx)
 		return -ENOMEM;
+
+	mutex_init(&rx->mclk_lock);
+	rx->bolero2 = data->bolero2;
+	rx->swr.reset_pending = rx->bolero2;
+
+	dais = devm_kmemdup(dev, rx_macro_dai, sizeof(rx_macro_dai), GFP_KERNEL);
+	if (!dais)
+		return -ENOMEM;
+	/* Native-rate GFM switching is not implemented for SM8350 yet. */
+	if (rx->bolero2)
+		for (i = 0; i < ARRAY_SIZE(rx_macro_dai); i++)
+			dais[i].playback.rates &= ~RX_MACRO_FRAC_RATES;
 
 	rx->macro = devm_clk_get_optional(dev, "macro");
 	if (IS_ERR(rx->macro))
@@ -3793,7 +4359,7 @@ static int rx_macro_probe(struct platform_device *pdev)
 	if (IS_ERR(rx->mclk))
 		return dev_err_probe(dev, PTR_ERR(rx->mclk), "unable to get mclk clock\n");
 
-	if (flags & LPASS_MACRO_FLAG_HAS_NPL_CLOCK) {
+	if (data->flags & LPASS_MACRO_FLAG_HAS_NPL_CLOCK) {
 		rx->npl = devm_clk_get(dev, "npl");
 		if (IS_ERR(rx->npl))
 			return dev_err_probe(dev, PTR_ERR(rx->npl), "unable to get npl clock\n");
@@ -3816,6 +4382,10 @@ static int rx_macro_probe(struct platform_device *pdev)
 		return PTR_ERR(base);
 
 	rx->codec_version = lpass_macro_get_codec_version();
+	if (rx->codec_version == LPASS_CODEC_VERSION_UNKNOWN)
+		return -EPROBE_DEFER;
+	if (rx->bolero2 && rx->codec_version != LPASS_CODEC_VERSION_2_0)
+		return dev_err_probe(dev, -ENODEV, "SM8350 requires Bolero 2.0\n");
 	struct reg_default *reg_defaults __free(kfree) = NULL;
 
 	switch (rx->codec_version) {
@@ -3827,7 +4397,7 @@ static int rx_macro_probe(struct platform_device *pdev)
 		rx->rxn_reg_stride = 0x80;
 		rx->rxn_reg_stride2 = 0xc;
 		def_count = ARRAY_SIZE(rx_defaults) + ARRAY_SIZE(rx_pre_2_5_defaults);
-		reg_defaults = kmalloc_array(def_count, sizeof(struct reg_default), GFP_KERNEL);
+		reg_defaults = kmalloc_objs(struct reg_default, def_count, GFP_KERNEL);
 		if (!reg_defaults)
 			return -ENOMEM;
 		memcpy(&reg_defaults[0], rx_defaults, sizeof(rx_defaults));
@@ -3841,7 +4411,7 @@ static int rx_macro_probe(struct platform_device *pdev)
 		rx->rxn_reg_stride = 0xc0;
 		rx->rxn_reg_stride2 = 0x0;
 		def_count = ARRAY_SIZE(rx_defaults) + ARRAY_SIZE(rx_2_5_defaults);
-		reg_defaults = kmalloc_array(def_count, sizeof(struct reg_default), GFP_KERNEL);
+		reg_defaults = kmalloc_objs(struct reg_default, def_count, GFP_KERNEL);
 		if (!reg_defaults)
 			return -ENOMEM;
 		memcpy(&reg_defaults[0], rx_defaults, sizeof(rx_defaults));
@@ -3859,6 +4429,9 @@ static int rx_macro_probe(struct platform_device *pdev)
 	if (!reg_config)
 		return -ENOMEM;
 
+	/* Common and version-specific registers interleave in address order. */
+	sort(reg_defaults, def_count, sizeof(*reg_defaults),
+	     rx_macro_reg_default_cmp, NULL);
 	reg_config->reg_defaults = reg_defaults;
 	reg_config->num_reg_defaults = def_count;
 
@@ -3871,8 +4444,12 @@ static int rx_macro_probe(struct platform_device *pdev)
 	rx->dev = dev;
 
 	/* set MCLK and NPL rates */
-	clk_set_rate(rx->mclk, MCLK_FREQ);
-	clk_set_rate(rx->npl, MCLK_FREQ);
+	ret = clk_set_rate(rx->mclk, MCLK_FREQ);
+	if (ret)
+		return ret;
+	ret = clk_set_rate(rx->npl, MCLK_FREQ);
+	if (ret)
+		return ret;
 
 	ret = clk_prepare_enable(rx->macro);
 	if (ret)
@@ -3894,36 +4471,47 @@ static int rx_macro_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_fsgen;
 
-	/* reset swr block  */
-	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
-			   CDC_RX_SWR_RESET_MASK,
-			   CDC_RX_SWR_RESET);
+	if (!rx->bolero2) {
+		ret = regmap_write_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+					CDC_RX_SWR_RESET_MASK, CDC_RX_SWR_RESET);
+		if (ret)
+			goto err_clkout;
+		ret = regmap_write_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+					CDC_RX_SWR_CLK_EN_MASK, CDC_RX_SWR_CLK_EN_MASK);
+		if (ret)
+			goto err_clkout;
+		ret = regmap_write_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
+					CDC_RX_SWR_RESET_MASK, 0);
+		if (ret)
+			goto err_clkout;
+	}
 
-	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
-			   CDC_RX_SWR_CLK_EN_MASK, 1);
-
-	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL,
-			   CDC_RX_SWR_RESET_MASK, 0);
-
-	ret = devm_snd_soc_register_component(dev, &rx_macro_component_drv,
-					      rx_macro_dai,
-					      ARRAY_SIZE(rx_macro_dai));
+	ret = pm_runtime_set_active(dev);
 	if (ret)
 		goto err_clkout;
-
-
 	pm_runtime_set_autosuspend_delay(dev, 3000);
 	pm_runtime_use_autosuspend(dev);
-	pm_runtime_mark_last_busy(dev);
-	pm_runtime_set_active(dev);
+	pm_runtime_get_noresume(dev);
 	pm_runtime_enable(dev);
 
+	ret = devm_add_action_or_reset(dev, rx_macro_cleanup, rx);
+	if (ret)
+		goto err_probe_pm;
 	ret = rx_macro_register_mclk_output(rx);
 	if (ret)
-		goto err_clkout;
-
+		goto err_probe_pm;
+	ret = devm_snd_soc_register_component(dev, &rx_macro_component_drv,
+					      dais, rx->bolero2 ? RX_MACRO_MAX_DAIS :
+					      RX_MACRO_AIF6_PB);
+	if (ret)
+		goto err_probe_pm;
+	pm_runtime_mark_last_busy(dev);
+	pm_runtime_put_autosuspend(dev);
 	return 0;
 
+err_probe_pm:
+	pm_runtime_put_noidle(dev);
+	return ret;
 err_clkout:
 	clk_disable_unprepare(rx->fsgen);
 err_fsgen:
@@ -3938,51 +4526,44 @@ err_dcodec:
 	return ret;
 }
 
-static void rx_macro_remove(struct platform_device *pdev)
-{
-	struct rx_macro *rx = dev_get_drvdata(&pdev->dev);
+static const struct rx_macro_data rx_npl_data = {
+	.flags = LPASS_MACRO_FLAG_HAS_NPL_CLOCK,
+};
 
-	clk_disable_unprepare(rx->mclk);
-	clk_disable_unprepare(rx->npl);
-	clk_disable_unprepare(rx->fsgen);
-	clk_disable_unprepare(rx->macro);
-	clk_disable_unprepare(rx->dcodec);
-}
+static const struct rx_macro_data rx_no_npl_data = {};
+
+static const struct rx_macro_data sm8350_rx_data = {
+	.flags = LPASS_MACRO_FLAG_HAS_NPL_CLOCK,
+	.bolero2 = true,
+};
 
 static const struct of_device_id rx_macro_dt_match[] = {
 	{
 		.compatible = "qcom,sc7280-lpass-rx-macro",
-		.data = (void *)LPASS_MACRO_FLAG_HAS_NPL_CLOCK,
+		.data = &rx_npl_data,
 
 	}, {
+		.compatible = "qcom,sm6115-lpass-rx-macro",
+		.data = &rx_npl_data,
+	}, {
 		.compatible = "qcom,sm8250-lpass-rx-macro",
-		.data = (void *)LPASS_MACRO_FLAG_HAS_NPL_CLOCK,
+		.data = &rx_npl_data,
+	}, {
+		.compatible = "qcom,sm8350-lpass-rx-macro",
+		.data = &sm8350_rx_data,
 	}, {
 		.compatible = "qcom,sm8450-lpass-rx-macro",
-		.data = (void *)LPASS_MACRO_FLAG_HAS_NPL_CLOCK,
+		.data = &rx_npl_data,
 	}, {
 		.compatible = "qcom,sm8550-lpass-rx-macro",
+		.data = &rx_no_npl_data,
 	}, {
 		.compatible = "qcom,sc8280xp-lpass-rx-macro",
-		.data = (void *)LPASS_MACRO_FLAG_HAS_NPL_CLOCK,
+		.data = &rx_npl_data,
 	},
 	{ }
 };
 MODULE_DEVICE_TABLE(of, rx_macro_dt_match);
-
-static int rx_macro_runtime_suspend(struct device *dev)
-{
-	struct rx_macro *rx = dev_get_drvdata(dev);
-
-	regcache_cache_only(rx->regmap, true);
-	regcache_mark_dirty(rx->regmap);
-
-	clk_disable_unprepare(rx->fsgen);
-	clk_disable_unprepare(rx->npl);
-	clk_disable_unprepare(rx->mclk);
-
-	return 0;
-}
 
 static int rx_macro_runtime_resume(struct device *dev)
 {
@@ -4007,9 +4588,15 @@ static int rx_macro_runtime_resume(struct device *dev)
 		goto err_fsgen;
 	}
 	regcache_cache_only(rx->regmap, false);
-	regcache_sync(rx->regmap);
+	ret = regcache_sync(rx->regmap);
+	if (ret) {
+		regcache_cache_only(rx->regmap, true);
+		goto err_sync;
+	}
 
 	return 0;
+err_sync:
+	clk_disable_unprepare(rx->fsgen);
 err_fsgen:
 	clk_disable_unprepare(rx->npl);
 err_npl:
@@ -4030,7 +4617,6 @@ static struct platform_driver rx_macro_driver = {
 		.pm = pm_ptr(&rx_macro_pm_ops),
 	},
 	.probe = rx_macro_probe,
-	.remove = rx_macro_remove,
 };
 
 module_platform_driver(rx_macro_driver);

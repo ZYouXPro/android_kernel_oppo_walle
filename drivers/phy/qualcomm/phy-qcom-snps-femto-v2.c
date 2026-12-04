@@ -138,6 +138,14 @@ struct qcom_snps_hsphy {
 	struct phy_override_seq update_seq_cfg[NUM_HSPHY_TUNING_PARAMS];
 };
 
+void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
+
+static void martini_usb_note(struct device *dev, const char *step, int result)
+{
+	if (!strncmp(dev_name(dev), "88e3000.", sizeof("88e3000.") - 1))
+		martini_probe_note(8, step, dev_name(dev), result);
+}
+
 static int qcom_snps_hsphy_clk_init(struct qcom_snps_hsphy *hsphy)
 {
 	struct device *dev = hsphy->dev;
@@ -390,11 +398,14 @@ static int qcom_snps_hsphy_init(struct phy *phy)
 
 	dev_vdbg(&phy->dev, "%s(): Initializing SNPS HS phy\n", __func__);
 
+	martini_usb_note(hsphy->dev, "USB2 PHY rails", 0);
 	ret = regulator_bulk_enable(ARRAY_SIZE(hsphy->vregs), hsphy->vregs);
+	martini_usb_note(hsphy->dev, "USB2 PHY rails result", ret);
 	if (ret)
 		return ret;
 
 	ret = clk_bulk_prepare_enable(hsphy->num_clks, hsphy->clks);
+	martini_usb_note(hsphy->dev, "USB2 PHY clocks result", ret);
 	if (ret) {
 		dev_err(&phy->dev, "failed to enable clocks, %d\n", ret);
 		goto poweroff_phy;
@@ -409,11 +420,13 @@ static int qcom_snps_hsphy_init(struct phy *phy)
 	usleep_range(100, 150);
 
 	ret = reset_control_deassert(hsphy->phy_reset);
+	martini_usb_note(hsphy->dev, "USB2 PHY reset result", ret);
 	if (ret) {
 		dev_err(&phy->dev, "failed to de-assert phy_reset, %d\n", ret);
 		goto disable_clks;
 	}
 
+	martini_usb_note(hsphy->dev, "USB2 PHY first MMIO", 0);
 	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_CFG0,
 					UTMI_PHY_CMN_CTRL_OVERRIDE_EN,
 					UTMI_PHY_CMN_CTRL_OVERRIDE_EN);
@@ -465,6 +478,7 @@ static int qcom_snps_hsphy_init(struct phy *phy)
 					UTMI_PHY_CMN_CTRL_OVERRIDE_EN, 0);
 
 	hsphy->phy_initialized = true;
+	martini_usb_note(hsphy->dev, "USB2 PHY MMIO init done", 0);
 
 	return 0;
 
@@ -576,7 +590,9 @@ static int qcom_snps_hsphy_probe(struct platform_device *pdev)
 
 	hsphy->dev = dev;
 
+	martini_usb_note(dev, "USB2 PHY map", 0);
 	hsphy->base = devm_platform_ioremap_resource(pdev, 0);
+	martini_usb_note(dev, "USB2 PHY map result", PTR_ERR_OR_ZERO(hsphy->base));
 	if (IS_ERR(hsphy->base))
 		return PTR_ERR(hsphy->base);
 

@@ -398,4 +398,10 @@ source "drivers/reset/sti/Kconfig"
 source "drivers/reset/hisilicon/Kconfig"
 source "drivers/reset/tegra/Kconfig"
 
+
+config RESET_QCOM_LPASS_SM8350
+	tristate "SM8350 LPASS SoundWire reset controller"
+	depends on ARCH_QCOM && REGMAP_MMIO
+
+
 endif

@@ -107,6 +107,7 @@ struct a6xx_gmu {
 	u32 cx_arc_votes[GMU_MAX_CX_FREQS];
 
 	unsigned long freq;
+	bool freq_needs_update;
 
 	struct a6xx_hfi_queue queues[2];
 

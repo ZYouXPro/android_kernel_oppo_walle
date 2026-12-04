@@ -1568,4 +1568,10 @@ config SM_VIDEOCC_8450
 	  SM8450 or SM8475 devices.
 	  Say Y if you want to support video devices and functionality such as
 	  video encode/decode.
+
+config SM_LPASS_GFM_8350
+	tristate "SM8350 LPASS RX GFM clock controller"
+	depends on COMMON_CLK_QCOM
+
+
 endif

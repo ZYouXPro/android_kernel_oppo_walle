@@ -1,0 +1,734 @@
+#define MARTINI_FIRSTSTAGE_RO 1
+#define MARTINI_FIRSTSTAGE_FB_PROBE 1
+#define MARTINI_FIRSTSTAGE_PAIR_USB 1
+#define MARTINI_NATIVE_HWKM_PROBE 1
+#define MARTINI_NATIVE_HWKM_STORAGE 1
+#define MARTINI_SHARED_RECOVERY 1
+#define MARTINI_FIRSTSTAGE_HAL_TRACE 1
+#define MARTINI_FIRSTSTAGE_QSEED_TRACE 1
+#define MARTINI_FIRSTSTAGE_QSEED_BRANCH 1
+#define MARTINI_FIRSTSTAGE_KM_AUDIT 1
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Included by arm64 setup.c in the Martini diagnostic build only. */
+#ifndef MARTINI_FDT_HOST_TEST
+#include <linux/libfdt.h>
+#include <linux/sizes.h>
+
+static const unsigned char martini_stage_dtb[] __initconst __aligned(8) = {
+#include "martini-stage-dtb.inc"
+};
+
+/* Unflattened nodes can retain pointers into the blob after free_initmem(). */
+static unsigned char martini_active_dtb[SZ_256K] __ro_after_init __aligned(8);
+#endif
+
+static bool __init martini_cells_match(const void *fdt, int node)
+{
+	return fdt_address_cells(fdt, node) == 2 && fdt_size_cells(fdt, node) == 2;
+}
+
+static int __init martini_copy_chosen(void *dst, const void *stock)
+{
+	static const char * const names[] = {
+		"bootargs", "linux,initrd-start", "linux,initrd-end",
+		"linux,usable-memory-range", "rng-seed",
+	};
+	int from = fdt_path_offset(stock, "/chosen");
+	int to = fdt_path_offset(dst, "/chosen");
+	unsigned int i;
+
+	if (from < 0 || to < 0)
+		return -FDT_ERR_NOTFOUND;
+	/* This handoff is for the stock ABL protocol, with no EFI or kexec metadata. */
+	if (fdt_getprop(stock, from, "linux,uefi-system-table", NULL) ||
+	    fdt_getprop(stock, from, "linux,kho-fdt", NULL))
+		return -FDT_ERR_BADVALUE;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		const void *value;
+		int ret, len;
+
+		value = fdt_getprop(stock, from, names[i], &len);
+		if (!value) {
+			if (len != -FDT_ERR_NOTFOUND)
+				return len;
+			continue;
+		}
+		ret = fdt_setprop(dst, to, names[i], value, len);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+#ifdef MARTINI_SHARED_RECOVERY
+static int __init martini_select_panel(void *dst)
+{
+	static const char dvt[] =
+		"msm_drm.dsi_display0=qcom,mdss_dsi_samsung_ams662zs01_dvt_dsc_cmd:";
+	static const char production[] =
+		"msm_drm.dsi_display0=qcom,mdss_dsi_samsung_ams662zs01_dsc_cmd:";
+	const char *args, *end, *compatible;
+	int chosen, panel, len, ret;
+
+	/* The stock SDE driver parses the ABL panel parameter itself. */
+	if (fdt_path_offset(dst, "/soc@0/qcom,dsi-display-primary") >= 0)
+		return 0;
+
+	chosen = fdt_path_offset(dst, "/chosen");
+	if (chosen < 0)
+		return chosen;
+	args = fdt_getprop(dst, chosen, "bootargs", &len);
+	if (!args || !memchr(args, '\0', len))
+		return 0;
+
+	while (*args) {
+		if (*args == ' ') {
+			args++;
+			continue;
+		}
+		end = strchr(args, ' ');
+		if (!end)
+			end = args + strlen(args);
+		if (end - args >= sizeof(dvt) - 1 &&
+		    !memcmp(args, dvt, sizeof(dvt) - 1)) {
+			compatible = "samsung,ams662zs01-dvt";
+			break;
+		}
+		if (end - args >= sizeof(production) - 1 &&
+		    !memcmp(args, production, sizeof(production) - 1)) {
+			compatible = "samsung,ams662zs01";
+			break;
+		}
+		args = end;
+	}
+	if (!*args)
+		return 0;
+
+	panel = fdt_path_offset(dst, "/soc@0/display-subsystem@ae00000/dsi@ae94000/panel@0");
+	if (panel < 0)
+		return panel;
+	ret = fdt_setprop_string(dst, panel, "compatible", compatible);
+	return ret ?: fdt_setprop_string(dst, panel, "status", "okay");
+}
+
+static int __init martini_add_reboot_mode(void *dst, const void *stock)
+{
+	static const char compatibles[] = "syscon\0simple-mfd";
+	fdt32_t regs[] = {
+		cpu_to_fdt32(0), cpu_to_fdt32(0x146bf000),
+		cpu_to_fdt32(0), cpu_to_fdt32(0x1000),
+	};
+	const fdt32_t *reg;
+	int imem, restart, len, ret;
+
+	imem = fdt_path_offset(stock, "/soc/qcom,msm-imem@146bf000");
+	if (imem < 0 || fdt_node_check_compatible(stock, imem, "qcom,msm-imem"))
+		return -FDT_ERR_BADVALUE;
+	reg = fdt_getprop(stock, imem, "reg", &len);
+	if (!reg || len != 2 * sizeof(*reg) ||
+	    fdt32_ld(reg) != 0x146bf000 || fdt32_ld(reg + 1) != 0x1000)
+		return -FDT_ERR_BADVALUE;
+	restart = fdt_subnode_offset(stock, imem, "restart_reason@65c");
+	if (restart < 0 ||
+	    fdt_node_check_compatible(stock, restart, "qcom,msm-imem-restart_reason"))
+		return -FDT_ERR_BADVALUE;
+	reg = fdt_getprop(stock, restart, "reg", &len);
+	if (!reg || len != 2 * sizeof(*reg) ||
+	    fdt32_ld(reg) != 0x65c || fdt32_ld(reg + 1) != 4)
+		return -FDT_ERR_BADVALUE;
+
+	/* The restart notifier records the stock ABL reason before PSCI reset. */
+	imem = fdt_add_subnode(dst, 0, "syscon@146bf000");
+	if (imem < 0)
+		return imem;
+	ret = fdt_setprop(dst, imem, "compatible", compatibles, sizeof(compatibles));
+	if (!ret)
+		ret = fdt_setprop(dst, imem, "reg", regs, sizeof(regs));
+	if (ret)
+		return ret;
+	restart = fdt_add_subnode(dst, imem, "reboot-mode");
+	if (restart < 0)
+		return restart;
+	ret = fdt_setprop_string(dst, restart, "compatible", "syscon-reboot-mode");
+	if (!ret)
+		ret = fdt_setprop_u32(dst, restart, "offset", 0x65c);
+	if (!ret)
+		ret = fdt_setprop_u32(dst, restart, "mode-normal", 0x77665501);
+	if (!ret)
+		ret = fdt_setprop_u32(dst, restart, "mode-recovery", 0x77665502);
+	if (!ret)
+		ret = fdt_setprop_u32(dst, restart, "mode-bootloader", 0x77665500);
+	return ret;
+}
+#endif
+
+#ifdef MARTINI_FIRSTSTAGE_RO
+/* Keep Android's AVB metadata from the actual stock FDT. Use the ramdisk
+ * fstab, which carries the original first-stage AVB options for this test. */
+static int __init martini_copy_android_firmware(void *dst, const void *stock)
+{
+	int firmware, android, vbmeta, from, len, ret;
+	const char *parts;
+
+	from = fdt_path_offset(stock, "/firmware/android/vbmeta");
+	if (from < 0 || fdt_node_check_compatible(stock, from, "android,vbmeta"))
+		return -FDT_ERR_BADVALUE;
+	parts = fdt_getprop(stock, from, "parts", &len);
+	if (!parts || len < 2 || len > 256 || parts[len - 1] ||
+	    memchr(parts, '\0', len - 1))
+		return -FDT_ERR_BADVALUE;
+	firmware = fdt_path_offset(dst, "/firmware");
+	if (firmware == -FDT_ERR_NOTFOUND)
+		firmware = fdt_add_subnode(dst, 0, "firmware");
+	if (firmware < 0)
+		return firmware;
+	android = fdt_add_subnode(dst, firmware, "android");
+	if (android < 0)
+		return android;
+	ret = fdt_setprop_string(dst, android, "compatible", "android,firmware");
+	if (ret)
+		return ret;
+	vbmeta = fdt_add_subnode(dst, android, "vbmeta");
+	if (vbmeta < 0)
+		return vbmeta;
+	ret = fdt_setprop_string(dst, vbmeta, "compatible", "android,vbmeta");
+	return ret ? ret : fdt_setprop(dst, vbmeta, "parts", parts, len);
+}
+#endif
+
+#ifdef MARTINI_FIRSTSTAGE_PAIR_USB
+static int __init martini_enable_paired_usb(void *dst, const void *stock)
+{
+	static const char * const paths[] = {
+		"/soc@0/rsc@18200000/regulators-0/ldo2",
+		"/soc@0/rsc@18200000/regulators-1/ldo1",
+		"/soc@0/phy@88e3000",
+		"/soc@0/usb@a6f8800",
+	};
+	static const char name[] = "oneplus,martini-ack-usb2";
+	static const char enabled[] = "enabled";
+	const char *marker;
+	int idx, len, node, ret;
+
+	marker = fdt_getprop(stock, 0, name, &len);
+	if (!marker && len == -FDT_ERR_NOTFOUND) {
+#ifndef MARTINI_FDT_HOST_TEST
+		pr_notice("MARTINI618: paired USB2 overlay marker absent\n");
+#endif
+		return 0;
+	}
+	if (!marker || len != sizeof(enabled) || memcmp(marker, enabled, sizeof(enabled)))
+		return -FDT_ERR_BADVALUE;
+
+	for (idx = 0; idx < ARRAY_SIZE(paths); idx++) {
+		node = fdt_path_offset(dst, paths[idx]);
+		if (node < 0)
+			return node;
+		ret = fdt_setprop_string(dst, node, "status", "okay");
+		if (ret)
+			return ret;
+	}
+
+#ifndef MARTINI_FDT_HOST_TEST
+	pr_notice("MARTINI618: paired DTBO enabled USB2 device mode\n");
+#endif
+	return fdt_setprop_string(dst, 0, name, enabled);
+}
+
+/* Retain the stock paths used by init.target.rc and the vendor USB rules. */
+static int __init martini_rename_node(void *fdt, const char *old_path,
+				      const char *new_path)
+{
+	static const char * const tables[] = { "/__symbols__", "/aliases" };
+	const size_t old_len = strlen(old_path), new_len = strlen(new_path);
+	const char *name = strrchr(new_path, '/') + 1;
+	int node, prop, len, ret;
+	node = fdt_path_offset(fdt, old_path);
+	if (node < 0)
+		return node;
+	/* libfdt may resolve a name without @unit-address to this same node. */
+	ret = fdt_path_offset(fdt, new_path);
+	if (ret >= 0 && ret != node)
+		return -FDT_ERR_EXISTS;
+	if (ret < 0 && ret != -FDT_ERR_NOTFOUND)
+		return ret;
+	ret = fdt_set_name(fdt, node, name);
+	if (ret)
+		return ret;
+
+	for (size_t i = 0; i < ARRAY_SIZE(tables); i++) {
+		node = fdt_path_offset(fdt, tables[i]);
+		if (node == -FDT_ERR_NOTFOUND)
+			continue;
+		if (node < 0)
+			return node;
+		fdt_for_each_property_offset(prop, fdt, node) {
+			char path[256];
+			const char *key, *value;
+			size_t suffix_len;
+
+			value = fdt_getprop_by_offset(fdt, prop, &key, &len);
+			if (!value)
+				return len;
+			if (len < 0 || (size_t)len <= old_len || memcmp(value, old_path, old_len) ||
+			    (value[old_len] != '\0' && value[old_len] != '/'))
+				continue;
+			suffix_len = len - old_len;
+			if (value[len - 1] || memchr(value, '\0', len - 1) ||
+			    suffix_len > sizeof(path) - new_len)
+				return -FDT_ERR_BADVALUE;
+			memcpy(path, new_path, new_len);
+			memcpy(path + new_len, value + old_len, suffix_len);
+			ret = fdt_setprop_string(fdt, node, key, path);
+			if (ret)
+				return ret;
+		}
+		if (prop != -FDT_ERR_NOTFOUND)
+			return prop;
+	}
+	return 0;
+}
+
+static int __init martini_use_stock_device_names(void *dst)
+{
+	int ret = martini_rename_node(dst, "/soc@0/usb@a6f8800/usb@a600000",
+				      "/soc@0/usb@a6f8800/dwc3@a600000");
+
+	return ret ? ret : martini_rename_node(dst, "/soc@0", "/soc");
+}
+
+#endif
+
+#ifdef MARTINI_FIRSTSTAGE_ICE_PROBE
+/* The firmware tree uses 32-bit cells for Lahaina's UFS register banks. */
+static int __init martini_add_ice_probe(void *dst, const void *stock)
+{
+	static const char names[] = "ufs_mem\0ufs_ice\0ufs_ice_hwkm";
+	const fdt32_t *reg, *domain;
+	const char *reg_names;
+	fdt32_t range[4], clock[2], power[2];
+	int src_bus, bus, from, host, gcc, node, len, ret;
+	uint32_t gcc_handle;
+
+	src_bus = fdt_path_offset(stock, "/soc");
+	bus = fdt_path_offset(dst, "/soc@0");
+	from = fdt_path_offset(stock, "/soc/ufshc@1d84000");
+	host = fdt_path_offset(dst, "/soc@0/ufshc@1d84000");
+	gcc = fdt_path_offset(dst, "/soc@0/clock-controller@100000");
+	if (src_bus < 0 || bus < 0 || from < 0 || host < 0 || gcc < 0 ||
+	    fdt_address_cells(stock, src_bus) != 1 || fdt_size_cells(stock, src_bus) != 1 ||
+	    !martini_cells_match(dst, bus) ||
+	    fdt_node_check_compatible(stock, from, "qcom,ufshc") ||
+	    fdt_node_check_compatible(dst, host, "qcom,sm8350-ufshc") ||
+	    fdt_node_check_compatible(dst, gcc, "qcom,gcc-sm8350"))
+		return -FDT_ERR_BADVALUE;
+
+	reg_names = fdt_getprop(stock, from, "reg-names", &len);
+	if (!reg_names || len != sizeof(names) || memcmp(reg_names, names, len))
+		return -FDT_ERR_BADVALUE;
+	reg = fdt_getprop(stock, from, "reg", &len);
+	if (!reg || len != 6 * sizeof(*reg) || fdt32_ld(reg + 2) != 0x01d88000 ||
+	    fdt32_ld(reg + 3) != 0x8000)
+		return -FDT_ERR_BADVALUE;
+	range[0] = range[2] = 0;
+	range[1] = reg[2];
+	range[3] = reg[3];
+
+	/* Use the ACK GCC IDs, never the phandles or clock IDs from 5.4. */
+	gcc_handle = fdt_get_phandle(dst, gcc);
+	domain = fdt_getprop(dst, host, "power-domains", &len);
+	if (!gcc_handle || !domain || len != sizeof(power) ||
+	    fdt32_ld(domain) != gcc_handle || fdt32_ld(domain + 1) != 3) /* UFS_PHY_GDSC */
+		return -FDT_ERR_BADVALUE;
+	memcpy(power, domain, sizeof(power));
+	clock[0] = cpu_to_fdt32(gcc_handle);
+	clock[1] = cpu_to_fdt32(158); /* GCC_UFS_PHY_ICE_CORE_CLK */
+
+	node = fdt_add_subnode(dst, bus, "ice-probe@1d88000");
+	if (node < 0)
+		return node;
+	ret = fdt_setprop_string(dst, node, "compatible", "oneplus,martini-ice-version-probe");
+	if (!ret)
+		ret = fdt_setprop(dst, node, "reg", range, sizeof(range));
+	if (!ret)
+		ret = fdt_setprop(dst, node, "clocks", clock, sizeof(clock));
+	if (!ret)
+		ret = fdt_setprop(dst, node, "power-domains", power, sizeof(power));
+	return ret;
+}
+#endif
+
+#ifdef MARTINI_NATIVE_HWKM_PROBE
+/* Validate the stock HWKM resource before using the ACK RPMh provider. */
+static int __init martini_add_hwkm_probe(void *dst, const void *stock)
+{
+#ifndef MARTINI_NATIVE_HWKM_STORAGE
+	static const char reg_names[] = "master\0slave";
+#endif
+	const fdt32_t reg[] = {
+		cpu_to_fdt32(0), cpu_to_fdt32(0x010c0000),
+		cpu_to_fdt32(0), cpu_to_fdt32(0x9000),
+		cpu_to_fdt32(0), cpu_to_fdt32(0x01d90000),
+		cpu_to_fdt32(0), cpu_to_fdt32(0x9000),
+	};
+	const fdt32_t *cells, *clock;
+	fdt32_t ack_clock[2];
+	int hwkm, stock_rpmh, ack_rpmh, node, bus, len, ret;
+	uint32_t phandle;
+
+	hwkm = fdt_path_offset(stock, "/soc/hwkm@10c0000");
+	stock_rpmh = fdt_path_offset(stock, "/soc/rsc@18200000/qcom,rpmhclk");
+	ack_rpmh = fdt_path_offset(dst, "/soc@0/rsc@18200000/clock-controller");
+	bus = fdt_path_offset(dst, "/soc@0");
+	if (hwkm < 0 || stock_rpmh < 0 || ack_rpmh < 0 || bus < 0 ||
+	    !martini_cells_match(dst, bus) ||
+	    fdt_node_check_compatible(stock, hwkm, "qcom,hwkm") ||
+	    fdt_node_check_compatible(stock, stock_rpmh, "qcom,lahaina-rpmh-clk") ||
+	    fdt_node_check_compatible(dst, ack_rpmh, "qcom,sm8350-rpmh-clk"))
+		return -FDT_ERR_BADVALUE;
+	cells = fdt_getprop(stock, hwkm, "reg", &len);
+	if (!cells || len != 4 * sizeof(*cells) || cells[0] != reg[1] ||
+	    cells[1] != reg[3] || cells[2] != reg[5] || cells[3] != reg[7])
+		return -FDT_ERR_BADVALUE;
+	cells = fdt_getprop(stock, hwkm, "qcom,op-freq-hz", &len);
+	if (!cells || len != sizeof(*cells) || fdt32_ld(cells) != 75000000)
+		return -FDT_ERR_BADVALUE;
+	clock = fdt_getprop(stock, hwkm, "clocks", &len);
+	if (!clock || len != sizeof(ack_clock) ||
+	    fdt_node_offset_by_phandle(stock, fdt32_ld(clock)) != stock_rpmh ||
+	    fdt32_ld(clock + 1) != 24) /* RPMH_HWKM_CLK */
+		return -FDT_ERR_BADVALUE;
+	phandle = fdt_get_phandle(dst, ack_rpmh);
+	if (!phandle)
+		return -FDT_ERR_BADVALUE;
+	ack_clock[0] = cpu_to_fdt32(phandle);
+	ack_clock[1] = cpu_to_fdt32(24);
+
+#ifdef MARTINI_NATIVE_HWKM_STORAGE
+	{
+		const fdt32_t ranges[] = {
+			cpu_to_fdt32(0), cpu_to_fdt32(0x01d88000),
+			cpu_to_fdt32(0), cpu_to_fdt32(0x8000),
+			reg[0], reg[1], reg[2], reg[3],
+			reg[4], reg[5], reg[6], reg[7],
+		};
+		const fdt32_t rates[] = {
+			cpu_to_fdt32(0), cpu_to_fdt32(0),
+			cpu_to_fdt32(75000000), cpu_to_fdt32(75000000),
+		};
+		static const char clocks[] = "martini_ice\0martini_hwkm";
+		static const char resources[] = "host\0martini_ice\0martini_master\0martini_slave";
+		fdt32_t clock_specs[4];
+		int gcc;
+
+		node = fdt_path_offset(dst, "/soc@0/ufshc@1d84000");
+		gcc = fdt_path_offset(dst, "/soc@0/clock-controller@100000");
+		if (node < 0 || gcc < 0 ||
+		    fdt_node_check_compatible(dst, node, "qcom,sm8350-ufshc") ||
+		    fdt_node_check_compatible(dst, gcc, "qcom,gcc-sm8350") ||
+		    !fdt_get_phandle(dst, gcc))
+			return -FDT_ERR_BADVALUE;
+		cells = fdt_getprop(dst, node, "reg", &len);
+		if (!cells || len != 4 * sizeof(*cells) || fdt32_ld(cells) ||
+		    fdt32_ld(cells + 1) != 0x01d84000 || fdt32_ld(cells + 2) ||
+		    fdt32_ld(cells + 3) != 0x3000)
+			return -FDT_ERR_BADVALUE;
+		clock_specs[0] = cpu_to_fdt32(fdt_get_phandle(dst, gcc));
+		clock_specs[1] = cpu_to_fdt32(158); /* GCC_UFS_PHY_ICE_CORE_CLK */
+		memcpy(clock_specs + 2, ack_clock, sizeof(ack_clock));
+		ret = fdt_appendprop(dst, node, "reg", ranges, sizeof(ranges));
+		if (!ret)
+			ret = fdt_setprop(dst, node, "reg-names", resources, sizeof(resources));
+		if (!ret)
+			ret = fdt_appendprop(dst, node, "clocks", clock_specs, sizeof(clock_specs));
+		if (!ret)
+			ret = fdt_appendprop(dst, node, "clock-names", clocks, sizeof(clocks));
+		if (!ret)
+			ret = fdt_appendprop(dst, node, "freq-table-hz", rates, sizeof(rates));
+		if (!ret)
+			ret = fdt_setprop(dst, node, "oneplus,martini-hwkm-v1", NULL, 0);
+		return ret;
+	}
+#else
+	node = fdt_add_subnode(dst, bus, "hwkm-probe@10c0000");
+	if (node < 0)
+		return node;
+	ret = fdt_setprop_string(dst, node, "compatible", "oneplus,martini-hwkm-v1-probe");
+	if (!ret)
+		ret = fdt_setprop(dst, node, "reg", reg, sizeof(reg));
+	if (!ret)
+		ret = fdt_setprop(dst, node, "reg-names", reg_names, sizeof(reg_names));
+	if (!ret)
+		ret = fdt_setprop(dst, node, "clocks", ack_clock, sizeof(ack_clock));
+	return ret;
+#endif
+}
+#endif
+
+#ifdef MARTINI_FIRSTSTAGE_CMA_PROBE
+/* Reserve only the three stock pools; do not export them or bind a consumer. */
+static int __init martini_add_qsee_cma(void *dst, const void *stock)
+{
+	static const struct {
+		const char *name;
+		u64 size;
+	} pools[] = {
+		{ "qseecom_ta_region", 0x01000000 },
+		{ "user_contig_region", 0x01000000 },
+		{ "qseecom_region", 0x01400000 },
+	};
+	static const char compat[] = "shared-dma-pool";
+	int src = fdt_path_offset(stock, "/reserved-memory");
+	int dest = fdt_path_offset(dst, "/reserved-memory");
+	unsigned int i;
+
+	if (src < 0 || dest < 0 || !martini_cells_match(stock, src) ||
+	    !martini_cells_match(dst, dest))
+		return -FDT_ERR_BADVALUE;
+
+	for (i = 0; i < ARRAY_SIZE(pools); i++) {
+		const char *name = pools[i].name;
+		const void *value;
+		const fdt64_t *cells;
+		int from = fdt_subnode_offset(stock, src, name);
+		int node, len, ret;
+
+		if (from < 0)
+			return from;
+		value = fdt_getprop(stock, from, "compatible", &len);
+		if (!value || len != sizeof(compat) || memcmp(value, compat, sizeof(compat)))
+			return -FDT_ERR_BADVALUE;
+		value = fdt_getprop(stock, from, "reusable", &len);
+		if (!value || len || fdt_getprop(stock, from, "reg", NULL) ||
+		    fdt_getprop(stock, from, "status", NULL) ||
+		    fdt_getprop(stock, from, "no-map", NULL) ||
+		    fdt_getprop(stock, from, "linux,cma-default", NULL) ||
+		    fdt_getprop(stock, from, "linux,dma-default", NULL))
+			return -FDT_ERR_BADVALUE;
+		cells = fdt_getprop(stock, from, "size", &len);
+		if (!cells || len != sizeof(*cells) || fdt64_ld(cells) != pools[i].size)
+			return -FDT_ERR_BADVALUE;
+		cells = fdt_getprop(stock, from, "alignment", &len);
+		if (!cells || len != sizeof(*cells) || fdt64_ld(cells) != 0x00400000)
+			return -FDT_ERR_BADVALUE;
+		cells = fdt_getprop(stock, from, "alloc-ranges", &len);
+		if (!cells || len != 2 * sizeof(*cells) || fdt64_ld(cells) ||
+		    fdt64_ld(cells + 1) != 0xffffffffULL)
+			return -FDT_ERR_BADVALUE;
+
+		node = fdt_add_subnode(dst, dest, name);
+		if (node < 0)
+			return node;
+		ret = fdt_setprop_string(dst, node, "compatible", compat);
+		if (!ret)
+			ret = fdt_setprop(dst, node, "reusable", NULL, 0);
+		if (!ret)
+			ret = fdt_setprop_u64(dst, node, "size", pools[i].size);
+		if (!ret)
+			ret = fdt_setprop_u64(dst, node, "alignment", 0x00400000);
+		if (!ret)
+			ret = fdt_setprop(dst, node, "alloc-ranges", cells, len);
+		if (ret)
+			return ret;
+	}
+	return fdt_setprop(dst, 0, "oneplus,martini-qsee-cma-probe", NULL, 0);
+}
+#endif
+
+static int __init martini_keep_reservations(void *dst, const void *stock)
+{
+	int src_root = fdt_path_offset(stock, "/reserved-memory");
+	int dst_root = fdt_path_offset(dst, "/reserved-memory");
+	int count = fdt_num_mem_rsv(stock);
+	int node, i;
+
+	if (src_root < 0 || dst_root < 0 || count < 0 || count > 32 ||
+	    !martini_cells_match(stock, src_root) || !martini_cells_match(dst, dst_root))
+		return -FDT_ERR_BADVALUE;
+
+	for (i = 0; i < count; i++) {
+		u64 base, size;
+		int ret = fdt_get_mem_rsv(stock, i, &base, &size);
+
+		if (!ret)
+			ret = fdt_add_mem_rsv(dst, base, size);
+		if (ret)
+			return ret;
+	}
+
+	fdt_for_each_subnode(node, stock, src_root) {
+		const fdt64_t *range;
+		const char *status;
+		bool nomap;
+		int other, len;
+
+		status = fdt_getprop(stock, node, "status", &len);
+		if (status && (len == sizeof("disabled")) && !memcmp(status, "disabled", len))
+			continue;
+		range = fdt_getprop(stock, node, "reg", &len);
+		if (!range && len == -FDT_ERR_NOTFOUND)
+			continue;
+		if (!range || len != 2 * sizeof(*range))
+			return -FDT_ERR_BADVALUE;
+		if (!fdt64_ld(range + 1))
+			continue;
+		nomap = fdt_getprop(stock, node, "no-map", NULL) != NULL;
+		fdt_for_each_subnode(other, dst, dst_root) {
+			const void *candidate;
+			int size;
+
+			candidate = fdt_getprop(dst, other, "reg", &size);
+			if (candidate && size == len && !memcmp(range, candidate, len))
+				break;
+		}
+		if (other < 0)
+			return -FDT_ERR_BADVALUE;
+		if (nomap) {
+			int ret = fdt_setprop(dst, other, "no-map", NULL, 0);
+
+			if (ret)
+				return ret;
+		} else if (fdt64_ld(range) == 0xe4d00000 &&
+			   fdt64_ld(range + 1) == 0x02300000) {
+			const char *label = fdt_getprop(stock, node, "label", &len);
+			int ret = fdt_delprop(dst, other, "no-map");
+
+			if (ret && ret != -FDT_ERR_NOTFOUND)
+				return ret;
+			if (!label || len != sizeof("cont_splash_region") ||
+			    memcmp(label, "cont_splash_region", len))
+				return -FDT_ERR_BADVALUE;
+			ret = fdt_setprop(dst, other, "label", label, len);
+			if (ret)
+				return ret;
+		}
+	}
+	return node == -FDT_ERR_NOTFOUND ? 0 : node;
+}
+
+static int __init martini_prepare_fdt(void *dst, size_t capacity,
+				     const void *stage, size_t stage_size,
+				     const void *stock, size_t stock_size)
+{
+	const fdt32_t *project;
+	const fdt64_t *ranges;
+	int len, from, to, i, ret;
+
+	if (!stock || stock_size < sizeof(struct fdt_header) ||
+	    fdt_check_header(stock) || fdt_totalsize(stock) > stock_size ||
+	    fdt_check_header(stage) || fdt_totalsize(stage) != stage_size)
+		return -FDT_ERR_BADMAGIC;
+	if (fdt_node_check_compatible(stock, 0, "qcom,lahaina") ||
+	    fdt_node_check_compatible(stage, 0, "oneplus,martini") ||
+	    !martini_cells_match(stock, 0) || !martini_cells_match(stage, 0))
+		return -FDT_ERR_BADVALUE;
+	project = fdt_getprop(stock, 0, "oplus,dtsi_no", &len);
+	if (!project || len != sizeof(*project) || fdt32_ld(project) != 20820)
+		return -FDT_ERR_BADVALUE;
+
+	from = fdt_path_offset(stock, "/memory");
+	to = fdt_path_offset(stage, "/memory@80000000");
+	if (from < 0 || to < 0)
+		return -FDT_ERR_NOTFOUND;
+	ranges = fdt_getprop(stock, from, "reg", &len);
+	if (!ranges || len < 16 || len > 16 * 16 || len % 16)
+		return -FDT_ERR_BADVALUE;
+	for (i = 0; i < len / 8; i += 2) {
+		u64 base = fdt64_ld(ranges + i), size = fdt64_ld(ranges + i + 1);
+
+		if (!size || base + size < base || ((base | size) & 4095))
+			return -FDT_ERR_BADVALUE;
+	}
+	ret = fdt_open_into(stage, dst, capacity);
+	if (!ret)
+		ret = fdt_setprop(dst, to, "reg", ranges, len);
+	if (!ret)
+		ret = martini_copy_chosen(dst, stock);
+#ifdef MARTINI_SHARED_RECOVERY
+	if (!ret)
+		ret = martini_select_panel(dst);
+	if (!ret)
+		ret = martini_add_reboot_mode(dst, stock);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_RO
+	if (!ret)
+		ret = martini_copy_android_firmware(dst, stock);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_PAIR_USB
+	if (!ret)
+		ret = martini_enable_paired_usb(dst, stock);
+#endif
+	if (!ret)
+		ret = martini_keep_reservations(dst, stock);
+	if (!ret) {
+		/* Original Lahaina driver excludes GPIOs 52 through 59. */
+		fdt32_t reserved[] = { cpu_to_fdt32(52), cpu_to_fdt32(8) };
+		int tlmm = fdt_path_offset(dst, "/soc@0/pinctrl@f100000");
+
+		if (tlmm < 0 || fdt_node_check_compatible(dst, tlmm, "qcom,sm8350-tlmm"))
+			return -FDT_ERR_BADVALUE;
+		ret = fdt_setprop(dst, tlmm, "gpio-reserved-ranges", reserved, sizeof(reserved));
+	}
+#ifdef MARTINI_FIRSTSTAGE_ICE_PROBE
+	if (!ret)
+		ret = martini_add_ice_probe(dst, stock);
+#endif
+#ifdef MARTINI_NATIVE_HWKM_PROBE
+	if (!ret)
+		ret = martini_add_hwkm_probe(dst, stock);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_CMA_PROBE
+	if (!ret)
+		ret = martini_add_qsee_cma(dst, stock);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_DMABUF_TEST
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-qsee-dmabuf-test", NULL, 0);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_ION_TEST
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-ion-test", NULL, 0);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_ION_EXEC
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-ion-fd-check", NULL, 0);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_SCM_INFO
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-scm-info", NULL, 0);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_SHM_TEST
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-shm-test", NULL, 0);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_QSEE_QUERY
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-qsee-query", NULL, 0);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_HAL_TRACE
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-hal-trace", NULL, 0);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_QSEED_TRACE
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-qseed-trace", NULL, 0);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_QSEED_BRANCH
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-qseed-branch", NULL, 0);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_KM_AUDIT
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-km-audit", NULL, 0);
+#endif
+#if defined(MARTINI_FIRSTSTAGE_FB_PROBE) && !defined(MARTINI_SHARED_RECOVERY)
+	if (!ret && !fdt_getprop(dst, 0, "oneplus,martini-ram-probe", NULL))
+		ret = fdt_setprop(dst, 0, "oneplus,martini-ram-probe", NULL, 0);
+#endif
+#ifdef MARTINI_FIRSTSTAGE_PAIR_USB
+	if (!ret)
+		ret = martini_use_stock_device_names(dst);
+#endif
+	return ret ? ret : fdt_pack(dst);
+}

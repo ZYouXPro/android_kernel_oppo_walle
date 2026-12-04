@@ -7,6 +7,55 @@
 #include <linux/module.h>
 #include <linux/msi.h>
 #include <linux/pci.h>
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
+#include "../../../../pci/pci.h"
 #include <linux/of.h>
 #include <linux/time.h>
 #include <linux/vmalloc.h>
@@ -531,10 +580,13 @@ static int ath11k_pci_claim(struct ath11k_pci *ab_pci, struct pci_dev *pdev)
 		goto out;
 	}
 
-	ret = pci_assign_resource(pdev, ATH11K_PCI_BAR_NUM);
-	if (ret) {
-		ath11k_err(ab, "failed to assign pci resource: %d\n", ret);
-		goto out;
+	/* The PCI core may already have allocated BAR0 from the bridge window. */
+	if (!pdev->resource[ATH11K_PCI_BAR_NUM].parent) {
+		ret = pci_assign_resource(pdev, ATH11K_PCI_BAR_NUM);
+		if (ret) {
+			ath11k_err(ab, "failed to assign pci resource: %d\n", ret);
+			goto out;
+		}
 	}
 
 	ret = pci_enable_device(pdev);
@@ -1031,6 +1083,11 @@ static int ath11k_pci_probe(struct pci_dev *pdev,
 		ath11k_pci_read_hw_version(ab, &soc_hw_version_major,
 					   &soc_hw_version_minor);
 		switch (soc_hw_version_major) {
+		case 1:
+			if (soc_hw_version_minor != 0x10)
+				goto unsupported_wcn6855_soc;
+			ab->hw_rev = ATH11K_HW_WCN6855_HW11;
+			break;
 		case 2:
 			switch (soc_hw_version_minor) {
 			case 0x00:
@@ -1318,5 +1375,6 @@ MODULE_LICENSE("Dual BSD/GPL");
 /* firmware files */
 MODULE_FIRMWARE(ATH11K_FW_DIR "/QCA6390/hw2.0/*");
 MODULE_FIRMWARE(ATH11K_FW_DIR "/QCN9074/hw1.0/*");
+MODULE_FIRMWARE(ATH11K_FW_DIR "/WCN6855/hw1.1/*");
 MODULE_FIRMWARE(ATH11K_FW_DIR "/WCN6855/hw2.0/*");
 MODULE_FIRMWARE(ATH11K_FW_DIR "/WCN6855/hw2.1/*");

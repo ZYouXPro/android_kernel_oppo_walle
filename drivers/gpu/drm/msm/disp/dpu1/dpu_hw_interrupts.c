@@ -268,6 +268,11 @@ irqreturn_t dpu_core_irq(struct msm_kms *kms)
 		enable_mask = DPU_REG_READ(&intr->hw, intr->intr_set[reg_idx].en_off);
 
 		/* and clear the interrupt */
+	static atomic_t martini_te_alert_budget_64_2d94e9f7 = ATOMIC_INIT(64);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_64_2d94e9f7) >= 0)
+		pr_alert("martini_te: irq-status reg=%d status=%#x enable=%#x\n",
+			      reg_idx, irq_status, enable_mask);
 		if (irq_status)
 			DPU_REG_WRITE(&intr->hw, intr->intr_set[reg_idx].clr_off,
 				     irq_status);
@@ -340,12 +345,22 @@ static int dpu_hw_intr_enable_irq_locked(struct dpu_hw_intr *intr,
 	} else {
 		dbgstr = "";
 
+	static atomic_t martini_te_alert_budget_32_494607c6 = ATOMIC_INIT(32);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_32_494607c6) >= 0)
+		pr_alert("martini_te: irq-write-before index=%d reg=%d bit=%d off=%#x mask=%#x\n",
+			      irq_idx, reg_idx, DPU_IRQ_BIT(irq_idx), reg->en_off, cache_irq_mask);
 		cache_irq_mask |= DPU_IRQ_MASK(irq_idx);
 		/* Cleaning any pending interrupt */
 		DPU_REG_WRITE(&intr->hw, reg->clr_off, DPU_IRQ_MASK(irq_idx));
 		/* Enabling interrupts with the new mask */
 		DPU_REG_WRITE(&intr->hw, reg->en_off, cache_irq_mask);
 
+	static atomic_t martini_te_alert_budget_48_8459ca26 = ATOMIC_INIT(48);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_48_8459ca26) >= 0)
+		pr_alert("martini_te: irq-enable index=%d reg=%d bit=%d off=%#x mask=%#x\n",
+			      irq_idx, reg_idx, DPU_IRQ_BIT(irq_idx), reg->en_off, cache_irq_mask);
 		/* ensure register write goes through */
 		wmb();
 
@@ -393,6 +408,11 @@ static int dpu_hw_intr_disable_irq_locked(struct dpu_hw_intr *intr,
 		dbgstr = "";
 
 		cache_irq_mask &= ~DPU_IRQ_MASK(irq_idx);
+	static atomic_t martini_te_alert_budget_48_ba2ad28a = ATOMIC_INIT(48);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_48_ba2ad28a) >= 0)
+		pr_alert("martini_te: irq-disable index=%d reg=%d bit=%d off=%#x mask=%#x\n",
+			      irq_idx, reg_idx, DPU_IRQ_BIT(irq_idx), reg->en_off, cache_irq_mask);
 		/* Disable interrupts based on the new mask */
 		DPU_REG_WRITE(&intr->hw, reg->en_off, cache_irq_mask);
 		/* Cleaning any pending interrupt */

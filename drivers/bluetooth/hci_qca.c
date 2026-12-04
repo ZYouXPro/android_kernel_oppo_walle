@@ -2437,10 +2437,15 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 			 * through the power sequence. In such cases, fall through
 			 * to follow the legacy flow.
 			 */
-			if (IS_ERR(qcadev->bt_power->pwrseq))
+			if (IS_ERR(qcadev->bt_power->pwrseq)) {
+				if (PTR_ERR(qcadev->bt_power->pwrseq) == -EPROBE_DEFER &&
+				    of_device_is_compatible(serdev->dev.of_node,
+							  "qcom,qca6490-bt"))
+					return -EPROBE_DEFER;
 				qcadev->bt_power->pwrseq = NULL;
-			else
+			} else {
 				break;
+			}
 		}
 		fallthrough;
 	case QCA_WCN3950:
@@ -2523,6 +2528,8 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 	}
 
 	hdev = qcadev->serdev_hu.hdev;
+
+	bt_dev_info(hdev, "QCA6490 Bluetooth registered");
 
 	if (power_ctrl_enabled) {
 		hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
@@ -2759,6 +2766,7 @@ static const struct of_device_id qca_bluetooth_of_match[] = {
 	{ .compatible = "qcom,wcn3998-bt", .data = &qca_soc_data_wcn3998},
 	{ .compatible = "qcom,wcn6750-bt", .data = &qca_soc_data_wcn6750},
 	{ .compatible = "qcom,wcn6855-bt", .data = &qca_soc_data_wcn6855},
+	{ .compatible = "qcom,qca6490-bt", .data = &qca_soc_data_wcn6855},
 	{ .compatible = "qcom,wcn7850-bt", .data = &qca_soc_data_wcn7850},
 	{ /* sentinel */ }
 };

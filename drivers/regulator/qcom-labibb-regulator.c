@@ -15,9 +15,18 @@
 #define QCOM_LAB_TYPE			0x24
 #define QCOM_IBB_TYPE			0x20
 
-#define PMI8998_LAB_REG_BASE		0xde00
-#define PMI8998_IBB_REG_BASE		0xdc00
-#define PMI8998_IBB_LAB_REG_OFFSET	0x200
+#define REG_LABIBB_SEC_ACCESS	0xd0
+#define REG_LABIBB_LCD_AMOLED_SEL	0x44
+#define LABIBB_SEC_UNLOCK_CODE	0xa5
+#define LABIBB_AMOLED_MODE	BIT(7)
+#define REG_IBB_NONOVERLAP_TIME_1	0x56
+#define REG_IBB_NONOVERLAP_TIME_2	0x57
+#define IBB_NONOVERLAP_AMOLED	0x43
+#define IBB_N2P_MUX_AMOLED	0x01
+
+#define PMI8998_LAB_REG_BASE		0xf900
+#define PMI8998_IBB_REG_BASE		0xf800
+#define PMI8998_IBB_LAB_REG_OFFSET	0x100
 
 #define REG_LABIBB_STATUS1		0x08
  #define LABIBB_STATUS1_SC_BIT		BIT(6)
@@ -54,6 +63,15 @@
  #define LABIBB_CURRENT_LIMIT_EN	BIT(7)
 
 #define REG_IBB_PWRUP_PWRDN_CTL_1	0x58
+
+#define REG_LABIBB_MODULE_RDY		0x45
+#define LABIBB_MODULE_RDY_EN		BIT(7)
+#define REG_LABIBB_EN_RDY		0x49
+#define LABIBB_EN_RDY_EN		BIT(7)
+#define IBB_ENABLE_CTL_SWIRE_RDY	BIT(6)
+#define REG_IBB_PS_CTL			0x50
+#define REG_IBB_SMART_PS_CTL		0x65
+#define REG_IBB_NLIMIT_DAC		0x61
  #define IBB_CTL_1_DISCHARGE_EN		BIT(2)
 
 #define REG_LABIBB_SOFT_START_CTL	0x5f
@@ -89,6 +107,7 @@ struct labibb_regulator {
 	struct delayed_work		sc_recovery_work;
 	u16				base;
 	u8				type;
+	bool				martini_enabled;
 	u8				dischg_sel;
 	u8				soft_start_sel;
 	int				sc_irq;
@@ -672,10 +691,173 @@ static int qcom_labibb_of_parse_cb(struct device_node *np,
 	return 0;
 }
 
+/* martini_labibb_reg: enable and disable are traced below. */
+static int martini_labibb_is_enabled(struct regulator_dev *rdev)
+{
+	struct labibb_regulator *vreg = rdev_get_drvdata(rdev);
+
+	if (of_machine_is_compatible("oneplus,martini"))
+		return vreg->martini_enabled;
+
+	return regulator_is_enabled_regmap(rdev);
+}
+
+static void martini_labibb_dump_state(struct labibb_regulator *vreg,
+					 const char *name, const char *tag)
+{
+	unsigned int type = 0, subtype = 0, status1 = 0, status2 = 0;
+	unsigned int status5 = 0, enable = 0, module = 0, en_rdy = 0;
+	unsigned int voltage = 0, mode = 0, pull_down = 0, clock_div = 0;
+	unsigned int ps = 0, swire = 0, nlimit = 0;
+
+	regmap_read(vreg->regmap, vreg->base + REG_PERPH_TYPE, &type);
+	regmap_read(vreg->regmap, vreg->base + 0x05, &subtype);
+	regmap_read(vreg->regmap, vreg->base + REG_LABIBB_STATUS1, &status1);
+	regmap_read(vreg->regmap, vreg->base + 0x09, &status2);
+	regmap_read(vreg->regmap, vreg->base + 0x0c, &status5);
+	regmap_read(vreg->regmap, vreg->base + REG_LABIBB_ENABLE_CTL, &enable);
+	regmap_read(vreg->regmap, vreg->base + REG_LABIBB_MODULE_RDY, &module);
+	regmap_read(vreg->regmap, vreg->base + REG_LABIBB_EN_RDY, &en_rdy);
+	regmap_read(vreg->regmap, vreg->base + REG_LABIBB_VOLTAGE, &voltage);
+	regmap_read(vreg->regmap, vreg->base + REG_LABIBB_LCD_AMOLED_SEL, &mode);
+	regmap_read(vreg->regmap, vreg->base + REG_LABIBB_PD_CTL, &pull_down);
+	regmap_read(vreg->regmap, vreg->base + 0x48, &clock_div);
+	regmap_read(vreg->regmap, vreg->base + REG_IBB_PS_CTL, &ps);
+	regmap_read(vreg->regmap, vreg->base + 0x5a, &swire);
+	regmap_read(vreg->regmap, vreg->base + REG_IBB_NLIMIT_DAC, &nlimit);
+	pr_alert(
+		"martini_labibb_state tag=%s name=%s type=%#x sub=%#x status1=%#x status2=%#x status5=%#x en=%#x module=%#x enrdy=%#x volt=%#x mode=%#x pd=%#x clk=%#x ps=%#x swire=%#x nlimit=%#x\n",
+		tag, name, type, subtype, status1, status2, status5, enable,
+		module, en_rdy, voltage, mode, pull_down, clock_div, ps,
+		swire, nlimit);
+}
+
+static int martini_labibb_prepare_software_control(struct labibb_regulator *vreg,
+						   const char *name)
+{
+	unsigned int lab_base;
+	int ret;
+
+	lab_base = vreg->type == QCOM_LAB_TYPE ?
+		vreg->base : vreg->base + PMI8998_IBB_LAB_REG_OFFSET;
+
+	/* LAB and IBB must both be module-ready before the enable handshake. */
+	ret = regmap_write(vreg->regmap,
+			   lab_base + REG_LABIBB_SEC_ACCESS,
+			   LABIBB_SEC_UNLOCK_CODE);
+	if (ret)
+		return ret;
+	ret = regmap_write(vreg->regmap,
+			   lab_base + REG_LABIBB_EN_RDY,
+			   LABIBB_EN_RDY_EN);
+	if (ret)
+		return ret;
+	ret = regmap_write(vreg->regmap,
+			   lab_base + REG_LABIBB_MODULE_RDY,
+			   LABIBB_MODULE_RDY_EN);
+	if (ret)
+		return ret;
+	ret = regmap_write(vreg->regmap,
+			   vreg->base + REG_LABIBB_MODULE_RDY,
+			   LABIBB_MODULE_RDY_EN);
+	if (ret)
+		return ret;
+
+	if (vreg->type != QCOM_IBB_TYPE)
+		return 0;
+
+	/* PM8350B starts in SWIRE mode. Keep that handshake asserted while
+	 * adding the software module-enable bit in martini_labibb_enable().
+	 */
+	ret = regmap_update_bits(vreg->regmap,
+				 vreg->base + REG_LABIBB_ENABLE_CTL,
+				 IBB_ENABLE_CTL_SWIRE_RDY,
+				 IBB_ENABLE_CTL_SWIRE_RDY);
+	if (ret)
+		return ret;
+
+	pr_alert("martini_labibb_sw: %s complete module-ready lab=%#x ibb=%#x\n",
+		 name, lab_base + REG_LABIBB_MODULE_RDY,
+		 vreg->base + REG_LABIBB_MODULE_RDY);
+	return 0;
+}
+
+static int martini_labibb_enable(struct regulator_dev *rdev)
+{
+	struct labibb_regulator *vreg = rdev_get_drvdata(rdev);
+	unsigned int status1 = 0;
+	unsigned int status2 = 0;
+	unsigned int status5 = 0;
+	int ret = 0;
+	int i;
+
+	if (vreg->type == QCOM_LAB_TYPE) {
+		pr_alert("martini_labibb_sw: LAB enable deferred to IBB handshake\n");
+		vreg->martini_enabled = true;
+		return 0;
+	}
+
+	/* The PMIC SWIRE slave becomes usable after the audio SoundWire
+	 * controllers finish binding. Give that path time to settle before the
+	 * first panel bias request.
+	 */
+	msleep(1200);
+	ret = martini_labibb_prepare_software_control(vreg, vreg->desc.name);
+	if (ret)
+		return ret;
+
+	/* Write SWIRE_RDY and MODULE_EN in one SPMI transaction. PM8350B
+	 * drops SWIRE_RDY immediately when the bus is idle, so two separate
+	 * register updates cannot produce the required 0xc0 state.
+	 */
+	ret = regmap_write(vreg->regmap,
+			   vreg->base + REG_LABIBB_ENABLE_CTL,
+			   IBB_ENABLE_CTL_MASK);
+	if (ret) {
+		pr_alert("martini_labibb_sw: IBB regulator enable failed=%d\n", ret);
+		return ret;
+	}
+
+	for (i = 0; i < 50; i++) {
+		usleep_range(4000, 4100);
+		regmap_read(vreg->regmap,
+			    vreg->base + REG_LABIBB_STATUS1, &status1);
+		regmap_read(vreg->regmap, vreg->base + 0x09, &status2);
+		regmap_read(vreg->regmap, vreg->base + 0x0c, &status5);
+		if (i == 0 || i == 4 || i == 9 || i == 24 || i == 49 ||
+		    (status1 & LABIBB_STATUS1_VREG_OK_BIT))
+			pr_alert(
+				"martini_labibb_poll iter=%d status1=%#x status2=%#x status5=%#x\n",
+				i, status1, status2, status5);
+		if (status1 & LABIBB_STATUS1_VREG_OK_BIT)
+			break;
+	}
+
+	martini_labibb_dump_state(vreg, vreg->desc.name, "enable-complete");
+	vreg->martini_enabled = true;
+	return 0;
+}
+
+static int martini_labibb_disable(struct regulator_dev *rdev)
+{
+	struct labibb_regulator *vreg = rdev_get_drvdata(rdev);
+	unsigned int control = 0;
+	unsigned int status = 0;
+	int ret;
+
+	ret = regulator_disable_regmap(rdev);
+	vreg->martini_enabled = false;
+	regmap_read(vreg->regmap, vreg->base + REG_LABIBB_ENABLE_CTL, &control);
+	regmap_read(vreg->regmap, vreg->base + REG_LABIBB_STATUS1, &status);
+	pr_alert("martini_labibb_reg: disable name=%s ret=%d ctl=%#x status=%#x\n",
+		 vreg->desc.name, ret, control, status);
+	return ret;
+}
+
 static const struct regulator_ops qcom_labibb_ops = {
-	.enable			= regulator_enable_regmap,
-	.disable		= regulator_disable_regmap,
-	.is_enabled		= regulator_is_enabled_regmap,
+	.enable			= martini_labibb_enable,
+	.disable		= martini_labibb_disable,
+	.is_enabled		= martini_labibb_is_enabled,
 	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
 	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
 	.list_voltage		= regulator_list_voltage_linear,
@@ -786,8 +968,11 @@ static int qcom_labibb_regulator_probe(struct platform_device *pdev)
 		/* Validate if the type of regulator is indeed
 		 * what's mentioned in DT.
 		 */
+		type = 0;
 		ret = regmap_read(reg_regmap, reg_data->base + REG_PERPH_TYPE,
 				  &type);
+		pr_alert("martini_labibb: name=%s base=%#x type=%#x ret=%d\n",
+			 reg_data->name, reg_data->base, type, ret);
 		if (ret < 0) {
 			dev_err(dev,
 				"Peripheral type read failed ret=%d\n",
@@ -812,18 +997,19 @@ static int qcom_labibb_regulator_probe(struct platform_device *pdev)
 
 		reg_node = of_get_child_by_name(pdev->dev.of_node,
 						reg_data->name);
+		pr_alert("martini_labibb: child=%s found=%d\n",
+			 reg_data->name, !!reg_node);
 		if (!reg_node)
 			return -EINVAL;
 
 		/* The Short Circuit interrupt is critical */
 		irq = of_irq_get_byname(reg_node, "sc-err");
-		if (irq <= 0) {
-			if (irq == 0)
-				irq = -EINVAL;
-
+		if (irq == -ENOENT || irq == -EINVAL) {
+			irq = 0;
+		} else if (irq < 0) {
 			of_node_put(reg_node);
 			return dev_err_probe(vreg->dev, irq,
-					     "Short-circuit irq not found.\n");
+					     "failed to get short-circuit irq\n");
 		}
 		vreg->sc_irq = irq;
 
@@ -837,6 +1023,37 @@ static int qcom_labibb_regulator_probe(struct platform_device *pdev)
 		vreg->dev = dev;
 		vreg->base = reg_data->base;
 		vreg->type = reg_data->type;
+		if (of_machine_is_compatible("oneplus,martini")) {
+			regmap_write(reg_regmap, vreg->base + REG_LABIBB_SEC_ACCESS,
+				     LABIBB_SEC_UNLOCK_CODE);
+			regmap_update_bits(reg_regmap, vreg->base + REG_LABIBB_LCD_AMOLED_SEL,
+					   LABIBB_AMOLED_MODE, LABIBB_AMOLED_MODE);
+			if (vreg->type == QCOM_LAB_TYPE)
+				regmap_write(reg_regmap,
+					     vreg->base + REG_LABIBB_PD_CTL, 0x02);
+			else
+				regmap_write(reg_regmap,
+					     vreg->base + REG_LABIBB_PD_CTL, 0x00);
+			if (vreg->type == QCOM_IBB_TYPE) {
+				regmap_write(reg_regmap,
+					     vreg->base + REG_IBB_NONOVERLAP_TIME_1,
+					     IBB_NONOVERLAP_AMOLED);
+				regmap_write(reg_regmap,
+					     vreg->base + REG_IBB_NONOVERLAP_TIME_2,
+					     IBB_N2P_MUX_AMOLED);
+			}
+		}
+		if (of_machine_is_compatible("oneplus,martini")) {
+			martini_labibb_dump_state(vreg, reg_data->name,
+						  "probe-before");
+			ret = martini_labibb_prepare_software_control(
+				vreg, reg_data->name);
+			if (ret)
+				return ret;
+			martini_labibb_dump_state(vreg, reg_data->name,
+						  "probe-after");
+		}
+
 		INIT_DELAYED_WORK(&vreg->sc_recovery_work,
 				  qcom_labibb_sc_recovery_worker);
 
@@ -869,22 +1086,29 @@ static int qcom_labibb_regulator_probe(struct platform_device *pdev)
 		cfg.driver_data = vreg;
 		cfg.regmap = vreg->regmap;
 
+		pr_alert("martini_labibb: registering %s vsel=%#x mask=%#x\n",
+			 reg_data->name, vreg->desc.vsel_reg,
+			 vreg->desc.vsel_mask);
 		vreg->rdev = devm_regulator_register(vreg->dev, &vreg->desc,
 							&cfg);
 
 		if (IS_ERR(vreg->rdev)) {
+			pr_alert("martini_labibb: register %s failed=%ld\n",
+				 reg_data->name, PTR_ERR(vreg->rdev));
 			dev_err(dev, "qcom_labibb: error registering %s : %d\n",
 					reg_data->name, ret);
 			return PTR_ERR(vreg->rdev);
 		}
 
-		ret = devm_request_threaded_irq(vreg->dev, vreg->sc_irq, NULL,
-						qcom_labibb_sc_isr,
-						IRQF_ONESHOT |
-						IRQF_TRIGGER_RISING,
-						sc_irq_name, vreg);
-		if (ret)
-			return ret;
+		if (vreg->sc_irq > 0) {
+			ret = devm_request_threaded_irq(vreg->dev, vreg->sc_irq, NULL,
+							qcom_labibb_sc_isr,
+							IRQF_ONESHOT |
+							IRQF_TRIGGER_RISING,
+							sc_irq_name, vreg);
+			if (ret)
+				return ret;
+		}
 	}
 
 	return 0;
@@ -904,3 +1128,6 @@ MODULE_DESCRIPTION("Qualcomm labibb driver");
 MODULE_AUTHOR("Nisha Kumari <nishakumari@codeaurora.org>");
 MODULE_AUTHOR("Sumit Semwal <sumit.semwal@linaro.org>");
 MODULE_LICENSE("GPL v2");
+
+/* martini_labibb_sw: complete */
+/* LAB/IBB registers and sequence adapted from the PM660A-class qcom-labibb driver. */

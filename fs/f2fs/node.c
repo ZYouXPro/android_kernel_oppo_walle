@@ -2501,6 +2501,9 @@ static void remove_free_nid(struct f2fs_sb_info *sbi, nid_t nid)
 		kmem_cache_free(free_nid_slab, i);
 }
 
+#include "martini-f2fs-oplus-inode.inc"
+#include "martini-f2fs-format-audit.inc"
+
 static int scan_nat_page(struct f2fs_sb_info *sbi,
 			struct f2fs_nat_block *nat_blk, nid_t start_nid)
 {

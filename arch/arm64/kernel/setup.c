@@ -167,11 +167,16 @@ static void __init smp_build_mpidr_hash(void)
 		pr_warn("Large number of MPIDR hash buckets detected\n");
 }
 
+#include "martini-fdt-handoff.h"
+
 static void __init setup_machine_fdt(phys_addr_t dt_phys)
 {
 	int size = 0;
 	void *dt_virt = fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL);
 	const char *name;
+	phys_addr_t scan_phys = dt_phys;
+	void *scan_fdt = dt_virt;
+	int ret;
 
 	if (dt_virt)
 		memblock_reserve(dt_phys, size);
@@ -180,7 +185,21 @@ static void __init setup_machine_fdt(phys_addr_t dt_phys)
 	 * dt_virt is a fixmap address, hence __pa(dt_virt) can't be used.
 	 * Pass dt_phys directly.
 	 */
-	if (!early_init_dt_scan(dt_virt, dt_phys)) {
+	ret = martini_prepare_fdt(martini_active_dtb, sizeof(martini_active_dtb),
+				  martini_stage_dtb, sizeof(martini_stage_dtb), dt_virt, size);
+	if (!ret) {
+		scan_fdt = martini_active_dtb;
+
+/* MARTINI_EARLY_RAM_CHECKPOINT_V1 setup */
+	writeq(0x5254484454465431ULL,
+	       (void __iomem *)early_ioremap(3922423816, 8));
+		scan_phys = __pa_symbol(martini_active_dtb);
+		pr_notice("MARTINI618_FDT: using embedded GCC/RPMh tree\n");
+	} else {
+		pr_warn("MARTINI618_FDT: keeping firmware tree (libfdt %d)\n", ret);
+	}
+
+	if (!early_init_dt_scan(scan_fdt, scan_phys)) {
 		pr_crit("\n"
 			"Error: invalid device tree blob: PA=%pa, VA=%px, size=%d bytes\n"
 			"The dtb must be 8-byte aligned and must not exceed 2 MB in size.\n"

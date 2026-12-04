@@ -43,9 +43,9 @@ USB_GADGET_COMPOSITE_OPTIONS();
 #define STRING_DESCRIPTION_IDX		USB_GADGET_FIRST_AVAIL_IDX
 
 static struct usb_string strings_dev[] = {
-	[USB_GADGET_MANUFACTURER_IDX].s = "",
-	[USB_GADGET_PRODUCT_IDX].s = GS_VERSION_NAME,
-	[USB_GADGET_SERIAL_IDX].s = "",
+	[USB_GADGET_MANUFACTURER_IDX].s = "OnePlus diagnostics",
+	[USB_GADGET_PRODUCT_IDX].s = "SM8350 early boot console",
+	[USB_GADGET_SERIAL_IDX].s = "MARTINI618DIAG",
 	[STRING_DESCRIPTION_IDX].s = NULL /* updated; f(use_acm) */,
 	{  } /* end of list */
 };
@@ -99,6 +99,11 @@ module_param(n_ports, uint, 0);
 MODULE_PARM_DESC(n_ports, "number of ports to create, default=1");
 
 static bool enable = true;
+static DEFINE_MUTEX(martini_serial_lock);
+static bool martini_serial_registered;
+static bool martini_serial_handed_off;
+
+void martini_gserial_handoff(void);
 
 static int switch_gserial_enable(bool do_enable);
 
@@ -201,6 +206,7 @@ static int gs_bind(struct usb_composite_dev *cdev)
 		goto fail;
 	device_desc.iManufacturer = strings_dev[USB_GADGET_MANUFACTURER_IDX].id;
 	device_desc.iProduct = strings_dev[USB_GADGET_PRODUCT_IDX].id;
+	device_desc.iSerialNumber = strings_dev[USB_GADGET_SERIAL_IDX].id;
 	status = strings_dev[STRING_DESCRIPTION_IDX].id;
 	serial_config_driver.iConfiguration = status;
 
@@ -238,6 +244,7 @@ static int gs_bind(struct usb_composite_dev *cdev)
 
 	usb_composite_overwrite_options(cdev, &coverwrite);
 	INFO(cdev, "%s\n", GS_VERSION_NAME);
+	pr_notice("MARTINI618: USB CDC printk-ring gadget ready\n");
 
 	return 0;
 fail1:
@@ -271,17 +278,47 @@ static struct usb_composite_driver gserial_driver = {
 	.unbind		= gs_unbind,
 };
 
+/* Called before configfs registers its driver, never while holding a UDC
+ * core lock. Unregister also removes a legacy driver waiting for a late UDC.
+ * The flag prevents a delayed initcall or module parameter stealing it back.
+ */
+void martini_gserial_handoff(void)
+{
+	mutex_lock(&martini_serial_lock);
+	martini_serial_handed_off = true;
+	if (martini_serial_registered) {
+		usb_composite_unregister(&gserial_driver);
+		martini_serial_registered = false;
+		pr_notice("MARTINI618 USB: early CDC released to configfs\n");
+	}
+	mutex_unlock(&martini_serial_lock);
+}
+EXPORT_SYMBOL_GPL(martini_gserial_handoff);
+
 static int switch_gserial_enable(bool do_enable)
 {
+	int ret = 0;
+
+	mutex_lock(&martini_serial_lock);
 	if (!serial_config_driver.label)
-		/* gserial_init() was not called, yet */
-		return 0;
-
-	if (do_enable)
-		return usb_composite_probe(&gserial_driver);
-
-	usb_composite_unregister(&gserial_driver);
-	return 0;
+		goto out;
+	if (do_enable) {
+		if (martini_serial_handed_off) {
+			ret = -EBUSY;
+			goto out;
+		}
+		if (!martini_serial_registered) {
+			ret = usb_composite_probe(&gserial_driver);
+			if (!ret)
+				martini_serial_registered = true;
+		}
+	} else if (martini_serial_registered) {
+		usb_composite_unregister(&gserial_driver);
+		martini_serial_registered = false;
+	}
+out:
+	mutex_unlock(&martini_serial_lock);
+	return ret;
 }
 
 static int __init gserial_init(void)
@@ -310,16 +347,15 @@ static int __init gserial_init(void)
 	}
 	strings_dev[STRING_DESCRIPTION_IDX].s = serial_config_driver.label;
 
-	if (!enable)
+	if (!enable || martini_serial_handed_off)
 		return 0;
 
-	return usb_composite_probe(&gserial_driver);
+	return switch_gserial_enable(true);
 }
 module_init(gserial_init);
 
 static void __exit gserial_cleanup(void)
 {
-	if (enable)
-		usb_composite_unregister(&gserial_driver);
+	switch_gserial_enable(false);
 }
 module_exit(gserial_cleanup);

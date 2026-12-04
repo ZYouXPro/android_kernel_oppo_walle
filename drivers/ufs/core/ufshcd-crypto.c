@@ -5,6 +5,8 @@
 
 #include <ufs/ufshcd.h>
 #include "ufshcd-crypto.h"
+#include "ufshcd-priv.h"
+#include "martini-ufs-crypto-recovery.inc"
 
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/ufshcd.h>
@@ -113,6 +115,10 @@ bool ufshcd_crypto_enable(struct ufs_hba *hba)
 
 	if (!(hba->caps & UFSHCD_CAP_CRYPTO))
 		return false;
+
+	/* SM8350 restores its own slots after HCE and ICE initialization. */
+	if (to_hba_priv(hba)->martini_crypto)
+		return true;
 
 	/* Reset might clear all keys, so reprogram all the keys. */
 	trace_android_rvh_ufs_reprogram_all_keys(hba, &err);
@@ -231,6 +237,9 @@ void ufshcd_init_crypto(struct ufs_hba *hba)
 	if (!(hba->caps & UFSHCD_CAP_CRYPTO))
 		return;
 
+	if (to_hba_priv(hba)->martini_crypto)
+		return;
+
 	/* Clear all keyslots. */
 	for (slot = 0; slot < hba->crypto_profile.num_slots; slot++)
 		hba->crypto_profile.ll_ops.keyslot_evict(&hba->crypto_profile,
@@ -239,6 +248,10 @@ void ufshcd_init_crypto(struct ufs_hba *hba)
 
 void ufshcd_crypto_register(struct ufs_hba *hba, struct request_queue *q)
 {
+	struct martini_ufs_crypto_recovery *recovery = to_hba_priv(hba)->martini_crypto;
+
+	if (recovery && !martini_ufs_crypto_online(recovery))
+		return;
 	if (hba->caps & UFSHCD_CAP_CRYPTO)
 		blk_crypto_register(&hba->crypto_profile, q);
 }

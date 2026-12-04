@@ -12,6 +12,8 @@
 #include <linux/raid/detect.h>
 #include "check.h"
 
+void martini_partition_seen(struct block_device *part);
+
 static int (*const check_part[])(struct parsed_partitions *) = {
 	/*
 	 * Probe partition formats with tables at disk address 0
@@ -138,7 +140,11 @@ static struct parsed_partitions *check_partition(struct gendisk *hd)
 	i = res = err = 0;
 	while (!res && check_part[i]) {
 		memset(state->parts, 0, state->limit * sizeof(state->parts[0]));
-		res = check_part[i++](state);
+		res = check_part[i](state);
+#ifdef CONFIG_EFI_PARTITION
+		state->martini_gpt = res > 0 && check_part[i] == efi_partition;
+#endif
+		i++;
 		if (res < 0) {
 			/*
 			 * We have hit an I/O error which we don't report now.
@@ -570,6 +576,9 @@ static bool blk_add_partition(struct gendisk *disk,
 		}
 		return true;
 	}
+
+	if (state->martini_gpt)
+		martini_partition_seen(part);
 
 	if (IS_BUILTIN(CONFIG_BLK_DEV_MD) &&
 	    (state->parts[p].flags & ADDPART_FLAG_RAID))

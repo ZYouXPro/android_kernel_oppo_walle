@@ -393,6 +393,25 @@ static s32 __user *get_out_fence_for_connector(struct drm_atomic_state *state,
 	return fence_ptr;
 }
 
+/* These names are only exposed by the Martini DPU/DSI drivers. */
+static bool martini_sde_property(struct drm_property *property, const char *name)
+{
+	return !strcmp(property->dev->driver->name, "msm_drm") &&
+	       !strcmp(property->name, name);
+}
+
+static int martini_sde_set_fence_ptr(s64 __user **slot, u64 val)
+{
+	s64 __user *ptr = u64_to_user_ptr(val);
+	s64 previous = 0;
+
+	if (ptr && get_user(previous, ptr))
+		return -EFAULT;
+
+	*slot = previous == -1 ? ptr : NULL;
+	return 0;
+}
+
 static int drm_atomic_crtc_set_property(struct drm_crtc *crtc,
 		struct drm_crtc_state *state, struct drm_property *property,
 		uint64_t val)
@@ -402,6 +421,9 @@ static int drm_atomic_crtc_set_property(struct drm_crtc *crtc,
 	bool replaced = false;
 	int ret;
 
+	if (martini_sde_property(property, "output_fence"))
+		return martini_sde_set_fence_ptr(
+			&state->state->crtcs[drm_crtc_index(crtc)].sde_output_fence_ptr, val);
 	if (property == config->prop_active)
 		state->active = val;
 	else if (property == config->prop_mode_id) {
@@ -481,7 +503,8 @@ drm_atomic_crtc_get_property(struct drm_crtc *crtc,
 		*val = (state->ctm) ? state->ctm->base.id : 0;
 	else if (property == config->gamma_lut_property)
 		*val = (state->gamma_lut) ? state->gamma_lut->base.id : 0;
-	else if (property == config->prop_out_fence_ptr)
+	else if (property == config->prop_out_fence_ptr ||
+		 martini_sde_property(property, "output_fence"))
 		*val = 0;
 	else if (property == crtc->scaling_filter_property)
 		*val = state->scaling_filter;
@@ -514,7 +537,10 @@ static int drm_atomic_plane_set_property(struct drm_plane *plane,
 		drm_atomic_set_fb_for_plane(state, fb);
 		if (fb)
 			drm_framebuffer_put(fb);
-	} else if (property == config->prop_in_fence_fd) {
+	} else if (martini_sde_property(property, "input_fence") && !val) {
+		return 0;
+	} else if (property == config->prop_in_fence_fd ||
+		   martini_sde_property(property, "input_fence")) {
 		if (state->fence)
 			return -EINVAL;
 
@@ -629,6 +655,8 @@ drm_atomic_plane_get_property(struct drm_plane *plane,
 
 	if (property == config->prop_fb_id) {
 		*val = (state->fb) ? state->fb->base.id : 0;
+	} else if (martini_sde_property(property, "input_fence")) {
+		*val = 0;
 	} else if (property == config->prop_in_fence_fd) {
 		*val = -1;
 	} else if (property == config->prop_crtc_id) {
@@ -900,6 +928,10 @@ static int drm_atomic_connector_set_property(struct drm_connector *connector,
 		if (fb)
 			drm_framebuffer_put(fb);
 		return ret;
+	} else if (martini_sde_property(property, "RETIRE_FENCE")) {
+		return martini_sde_set_fence_ptr(
+			&state->state->connectors[drm_connector_index(connector)].sde_retire_fence_ptr,
+			val);
 	} else if (property == config->writeback_out_fence_ptr_property) {
 		s32 __user *fence_ptr = u64_to_user_ptr(val);
 
@@ -988,7 +1020,8 @@ drm_atomic_connector_get_property(struct drm_connector *connector,
 	} else if (property == config->writeback_fb_id_property) {
 		/* Writeback framebuffer is one-shot, write and forget */
 		*val = 0;
-	} else if (property == config->writeback_out_fence_ptr_property) {
+	} else if (property == config->writeback_out_fence_ptr_property ||
+		   martini_sde_property(property, "RETIRE_FENCE")) {
 		*val = 0;
 	} else if (property == connector->max_bpc_property) {
 		*val = state->max_requested_bpc;
@@ -1328,9 +1361,18 @@ int drm_atomic_set_property(struct drm_atomic_state *state,
 
 struct drm_out_fence_state {
 	s32 __user *out_fence_ptr;
+	s64 __user *sde_fence_ptr;
 	struct sync_file *sync_file;
 	int fd;
 };
+
+static int put_out_fence_fd(struct drm_out_fence_state *fence, int fd)
+{
+	if (fence->sde_fence_ptr)
+		return put_user((s64)fd, fence->sde_fence_ptr);
+
+	return put_user((s32)fd, fence->out_fence_ptr);
+}
 
 static int setup_out_fence(struct drm_out_fence_state *fence_state,
 			   struct dma_fence *fence)
@@ -1339,7 +1381,7 @@ static int setup_out_fence(struct drm_out_fence_state *fence_state,
 	if (fence_state->fd < 0)
 		return fence_state->fd;
 
-	if (put_user(fence_state->fd, fence_state->out_fence_ptr))
+	if (put_out_fence_fd(fence_state, fence_state->fd))
 		return -EFAULT;
 
 	fence_state->sync_file = sync_file_create(fence);
@@ -1347,6 +1389,44 @@ static int setup_out_fence(struct drm_out_fence_state *fence_state,
 		return -ENOMEM;
 
 	return 0;
+}
+
+/* Both vendor fences signal at the CRTC's scanout completion. */
+static int martini_sde_prepare_fence(struct drm_crtc *crtc,
+				    struct drm_crtc_state *crtc_state,
+				    s64 __user *ptr,
+				    struct drm_out_fence_state **fence_state,
+				    unsigned int *num_fences)
+{
+	struct drm_pending_vblank_event *event = crtc_state->event;
+	struct drm_out_fence_state *f;
+	struct dma_fence *fence;
+
+	fence = event ? event->base.fence : NULL;
+	if (!fence) {
+		fence = drm_crtc_create_fence(crtc);
+		if (!fence)
+			return -ENOMEM;
+	}
+
+	if (!event) {
+		event = create_vblank_event(crtc, 0);
+		if (!event) {
+			dma_fence_put(fence);
+			return -ENOMEM;
+		}
+		crtc_state->event = event;
+	}
+	event->base.fence = fence;
+
+	f = krealloc_array(*fence_state, *num_fences + 1, sizeof(*f), GFP_KERNEL);
+	if (!f)
+		return -ENOMEM;
+	*fence_state = f;
+	f = &f[(*num_fences)++];
+	*f = (struct drm_out_fence_state) { .sde_fence_ptr = ptr };
+
+	return setup_out_fence(f, fence);
 }
 
 static int prepare_signaling(struct drm_device *dev,
@@ -1422,6 +1502,14 @@ static int prepare_signaling(struct drm_device *dev,
 			crtc_state->event->base.fence = fence;
 		}
 
+		if (state->crtcs[i].sde_output_fence_ptr) {
+			ret = martini_sde_prepare_fence(crtc, crtc_state,
+					state->crtcs[i].sde_output_fence_ptr,
+					fence_state, num_fences);
+			if (ret)
+				return ret;
+		}
+
 		c++;
 	}
 
@@ -1430,6 +1518,18 @@ static int prepare_signaling(struct drm_device *dev,
 		struct drm_out_fence_state *f;
 		struct dma_fence *fence;
 		s32 __user *fence_ptr;
+
+		if (state->connectors[i].sde_retire_fence_ptr && conn_state->crtc) {
+			crtc = conn_state->crtc;
+			crtc_state = drm_atomic_get_crtc_state(state, crtc);
+			if (IS_ERR(crtc_state))
+				return PTR_ERR(crtc_state);
+			ret = martini_sde_prepare_fence(crtc, crtc_state,
+					state->connectors[i].sde_retire_fence_ptr,
+					fence_state, num_fences);
+			if (ret)
+				return ret;
+		}
 
 		if (!conn_state->writeback_job)
 			continue;
@@ -1516,8 +1616,7 @@ static void complete_signaling(struct drm_device *dev,
 			put_unused_fd(fence_state[i].fd);
 
 		/* If this fails log error to the user */
-		if (fence_state[i].out_fence_ptr &&
-		    put_user(-1, fence_state[i].out_fence_ptr))
+		if (put_out_fence_fd(&fence_state[i], -1))
 			drm_dbg_atomic(dev, "Couldn't clear out_fence_ptr\n");
 	}
 
@@ -1699,6 +1798,13 @@ retry:
 	}
 
 out:
+	if (!strcmp(dev->driver->name, "msm_drm")) {
+		static atomic_t trace_budget = ATOMIC_INIT(96);
+
+		if (atomic_dec_if_positive(&trace_budget) >= 0)
+			trace_printk("martini_drm_ioctl flags=%#x objects=%u ret=%d\n",
+				     arg->flags, arg->count_objs, ret);
+	}
 	complete_signaling(dev, state, fence_state, num_fences, !ret);
 
 	if (ret == -EDEADLK) {

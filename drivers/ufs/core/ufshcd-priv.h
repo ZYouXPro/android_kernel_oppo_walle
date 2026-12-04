@@ -6,9 +6,17 @@
 #include <linux/pm_runtime.h>
 #include <ufs/ufshcd.h>
 
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+struct martini_ufs_crypto_recovery;
+#endif
+
 struct ufs_hba_priv {
 	struct ufs_hba hba;
 	bool zwor_sup;
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+	/* Set once before publishing queues; keep the state until they drain. */
+	struct martini_ufs_crypto_recovery *martini_crypto;
+#endif
 };
 
 static inline struct ufs_hba_priv *to_hba_priv(struct ufs_hba *hba)

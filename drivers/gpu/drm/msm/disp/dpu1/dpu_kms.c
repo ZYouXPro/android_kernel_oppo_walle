@@ -470,6 +470,11 @@ static void dpu_kms_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
 			continue;
 
 		trace_dpu_kms_commit(DRMID(crtc));
+	static atomic_t martini_alert_budget_6 = ATOMIC_INIT(192);
+
+	if (atomic_dec_if_positive(&martini_alert_budget_6) >= 0)
+		pr_alert("martini_dpu: kickoff crtc=%u active=%d planes=%#x\n",
+			      crtc->base.id, crtc->state->active, crtc->state->plane_mask);
 		dpu_crtc_commit_kickoff(crtc);
 	}
 }
@@ -481,8 +486,26 @@ static void dpu_kms_complete_commit(struct msm_kms *kms, unsigned crtc_mask)
 
 	DPU_ATRACE_BEGIN("kms_complete_commit");
 
-	for_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask)
+	for_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask) {
+		struct drm_encoder *encoder;
+
 		dpu_crtc_complete_commit(crtc);
+		if (!crtc->state->active || !crtc->state->plane_mask)
+			continue;
+
+		drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask) {
+			int ret;
+
+			if (!msm_dsi_martini_frame_pending(encoder))
+				continue;
+
+			ret = dpu_encoder_wait_for_tx_complete(encoder);
+			trace_printk("martini_panel_first_frame crtc=%u ret=%d\n",
+				     crtc->base.id, ret);
+			if (!ret)
+				msm_dsi_martini_frame_done(encoder);
+		}
+	}
 
 	DPU_ATRACE_END("kms_complete_commit");
 }
@@ -519,7 +542,18 @@ static void dpu_kms_wait_for_commit_done(struct msm_kms *kms,
 		 * plane_cleanup. For example, wait for vsync in case of video
 		 * mode panels. This may be a no-op for command mode panels.
 		 */
+	static atomic_t martini_alert_budget_7 = ATOMIC_INIT(192);
+
+	if (atomic_dec_if_positive(&martini_alert_budget_7) >= 0)
+		pr_alert("martini_dpu: wait crtc=%u enable=%d active=%d\n",
+			      crtc->base.id, crtc->state->enable,
+			      drm_atomic_crtc_effectively_active(crtc->state));
 		trace_dpu_kms_wait_for_commit_done(DRMID(crtc));
+	static atomic_t martini_alert_budget_8 = ATOMIC_INIT(192);
+
+	if (atomic_dec_if_positive(&martini_alert_budget_8) >= 0)
+		pr_alert("martini_dpu: encoder-wait crtc=%u encoder=%u\n",
+			      crtc->base.id, encoder->base.id);
 		ret = dpu_encoder_wait_for_commit_done(encoder);
 		if (ret && ret != -EWOULDBLOCK) {
 			DPU_ERROR("wait for commit done returned %d\n", ret);

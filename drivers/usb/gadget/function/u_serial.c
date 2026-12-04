@@ -25,6 +25,7 @@
 #include <linux/export.h>
 #include <linux/module.h>
 #include <linux/console.h>
+#include <linux/kref.h>
 #include <linux/kstrtox.h>
 #include <linux/kthread.h>
 #include <linux/workqueue.h>
@@ -32,6 +33,8 @@
 #include <linux/serial.h>
 
 #include "u_serial.h"
+extern ssize_t martini_printk_read(u64 seq, char *buf, size_t size,
+					   u64 *next_seq);
 
 
 /*
@@ -89,12 +92,13 @@ static DEFINE_SPINLOCK(serial_port_lock);
 
 /* console info */
 struct gs_console {
-	struct console		console;
-	struct work_struct	work;
+	struct delayed_work	work;
 	spinlock_t		lock;
-	struct usb_request	*req;
-	struct kfifo		buf;
-	size_t			missed;
+	struct kref		ref;
+	struct gs_log_request	*request;
+	u64			seq;
+	u64			session;
+	bool			host_open;
 };
 
 /*
@@ -927,190 +931,213 @@ static struct tty_driver *gs_tty_driver;
 
 #ifdef CONFIG_U_SERIAL_CONSOLE
 
-static void gs_console_complete_out(struct usb_ep *ep, struct usb_request *req)
-{
-	struct gs_console *cons = req->context;
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* This diagnostic port reads printk records only while the host asserts DTR. */
+#define GS_LOG_REQUEST_SIZE 8192
+#define GS_LOG_POLL_MS 100
 
-	switch (req->status) {
-	default:
-		pr_warn("%s: unexpected %s status %d\n",
-			__func__, ep->name, req->status);
-		fallthrough;
-	case 0:
-		/* normal completion */
-		spin_lock(&cons->lock);
-		req->length = 0;
-		schedule_work(&cons->work);
-		spin_unlock(&cons->lock);
-		break;
-	case -ECONNRESET:
-	case -ESHUTDOWN:
-		/* disconnect */
-		pr_vdebug("%s: %s shutdown\n", __func__, ep->name);
-		break;
-	}
+struct gs_log_request {
+	struct kref ref;
+	struct gs_console *console;
+	struct usb_ep *ep;
+	struct usb_request *req;
+	u64 next_seq;
+	u64 session;
+	bool in_flight;
+};
+
+static void gs_console_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct gs_console, ref));
 }
 
-static void __gs_console_push(struct gs_console *cons)
+static void gs_log_request_free(struct kref *ref)
 {
-	struct usb_request *req = cons->req;
-	struct usb_ep *ep;
-	size_t size;
+	struct gs_log_request *request = container_of(ref, struct gs_log_request, ref);
 
-	if (!req)
-		return;	/* disconnected */
+	gs_free_req(request->ep, request->req);
+	kref_put(&request->console->ref, gs_console_free);
+	kfree(request);
+}
 
-	if (req->length)
-		return;	/* busy */
+static void gs_console_complete_out(struct usb_ep *ep, struct usb_request *req)
+{
+	struct gs_log_request *request = req->context;
+	struct gs_console *cons = request->console;
+	unsigned long flags;
+	bool delivered = !req->status && req->actual == req->length;
 
-	ep = cons->console.data;
-	size = kfifo_out(&cons->buf, req->buf, ep->maxpacket);
-	if (!size)
-		return;
-
-	if (cons->missed && ep->maxpacket >= 64) {
-		char buf[64];
-		size_t len;
-
-		len = sprintf(buf, "\n[missed %zu bytes]\n", cons->missed);
-		kfifo_in(&cons->buf, buf, len);
-		cons->missed = 0;
+	spin_lock_irqsave(&cons->lock, flags);
+	request->in_flight = false;
+	if (cons->request == request) {
+		if (request->session == cons->session && delivered)
+			cons->seq = request->next_seq;
+		if (cons->host_open)
+			queue_delayed_work(system_wq, &cons->work,
+					   delivered ? 0 : msecs_to_jiffies(GS_LOG_POLL_MS));
 	}
+	spin_unlock_irqrestore(&cons->lock, flags);
 
-	req->length = size;
-
-	spin_unlock_irq(&cons->lock);
-	if (usb_ep_queue(ep, req, GFP_ATOMIC))
-		req->length = 0;
-	spin_lock_irq(&cons->lock);
+	kref_put(&request->ref, gs_log_request_free);
 }
 
 static void gs_console_work(struct work_struct *work)
 {
-	struct gs_console *cons = container_of(work, struct gs_console, work);
-
-	spin_lock_irq(&cons->lock);
-
-	__gs_console_push(cons);
-
-	spin_unlock_irq(&cons->lock);
-}
-
-static void gs_console_write(struct console *co,
-			     const char *buf, unsigned count)
-{
-	struct gs_console *cons = container_of(co, struct gs_console, console);
+	struct gs_console *cons = container_of(to_delayed_work(work),
+					      struct gs_console, work);
+	struct gs_log_request *request;
+	struct usb_request *req;
 	unsigned long flags;
-	size_t n;
+	u64 next;
+	ssize_t len;
+	int ret;
 
 	spin_lock_irqsave(&cons->lock, flags);
+	request = cons->request;
+	if (!request || !cons->host_open || request->in_flight)
+		goto out;
 
-	n = kfifo_in(&cons->buf, buf, count);
-	if (n < count)
-		cons->missed += count - n;
+	req = request->req;
+	next = cons->seq;
+	len = martini_printk_read(cons->seq, req->buf, GS_LOG_REQUEST_SIZE, &next);
+	if (len <= 0) {
+		cons->seq = next;
+		goto retry;
+	}
 
-	if (cons->req && !cons->req->length)
-		schedule_work(&cons->work);
+	request->next_seq = next;
+	request->session = cons->session;
+	req->length = len;
+	req->zero = 1;
+	request->in_flight = true;
+	/* Disconnect may detach the request, and DWC3 may complete it during
+	 * queue submission on error. Hold independent references for both.
+	 */
+	kref_get(&request->ref);
+	kref_get(&request->ref);
+	spin_unlock_irqrestore(&cons->lock, flags);
 
+	ret = usb_ep_queue(request->ep, req, GFP_ATOMIC);
+	spin_lock_irqsave(&cons->lock, flags);
+	if (ret && request->in_flight) {
+		request->in_flight = false;
+		kref_put(&request->ref, gs_log_request_free);
+		if (cons->request == request && cons->host_open)
+			queue_delayed_work(system_wq, &cons->work,
+					   msecs_to_jiffies(GS_LOG_POLL_MS));
+	}
+	spin_unlock_irqrestore(&cons->lock, flags);
+	kref_put(&request->ref, gs_log_request_free);
+	return;
+
+retry:
+	queue_delayed_work(system_wq, &cons->work, msecs_to_jiffies(GS_LOG_POLL_MS));
+out:
 	spin_unlock_irqrestore(&cons->lock, flags);
 }
 
-static struct tty_driver *gs_console_device(struct console *co, int *index)
+void gserial_console_dtr(struct gserial *gser, bool asserted)
 {
-	*index = co->index;
-	return gs_tty_driver;
+	struct gs_console *cons;
+	struct gs_port *port;
+	unsigned long flags;
+
+	spin_lock_irqsave(&serial_port_lock, flags);
+	port = gser->ioport;
+	if (!port)
+		goto out;
+	spin_lock(&port->port_lock);
+	cons = port->console;
+	if (!cons)
+		goto unlock_port;
+	spin_lock(&cons->lock);
+	if (asserted != cons->host_open) {
+		cons->host_open = asserted;
+		if (asserted) {
+			cons->seq = 0;
+			cons->session++;
+			mod_delayed_work(system_wq, &cons->work, 0);
+		}
+	}
+	spin_unlock(&cons->lock);
+unlock_port:
+	spin_unlock(&port->port_lock);
+out:
+	spin_unlock_irqrestore(&serial_port_lock, flags);
 }
+EXPORT_SYMBOL_GPL(gserial_console_dtr);
 
 static int gs_console_connect(struct gs_port *port)
 {
 	struct gs_console *cons = port->console;
-	struct usb_request *req;
-	struct usb_ep *ep;
+	struct usb_ep *ep = port->port_usb->in;
+	struct gs_log_request *request;
 
 	if (!cons)
 		return 0;
-
-	ep = port->port_usb->in;
-	req = gs_alloc_req(ep, ep->maxpacket, GFP_ATOMIC);
-	if (!req)
+	request = kzalloc(sizeof(*request), GFP_ATOMIC);
+	if (!request)
 		return -ENOMEM;
-	req->complete = gs_console_complete_out;
-	req->context = cons;
-	req->length = 0;
-
+	request->req = gs_alloc_req(ep, GS_LOG_REQUEST_SIZE, GFP_ATOMIC);
+	if (!request->req) {
+		kfree(request);
+		return -ENOMEM;
+	}
+	kref_init(&request->ref);
+	kref_get(&cons->ref);
+	request->ep = ep;
+	request->console = cons;
+	request->req->complete = gs_console_complete_out;
+	request->req->context = request;
 	spin_lock(&cons->lock);
-	cons->req = req;
-	cons->console.data = ep;
+	cons->request = request;
 	spin_unlock(&cons->lock);
-
-	pr_debug("ttyGS%d: console connected!\n", port->port_num);
-
-	schedule_work(&cons->work);
-
 	return 0;
 }
 
 static void gs_console_disconnect(struct gs_port *port)
 {
 	struct gs_console *cons = port->console;
-	struct usb_request *req;
-	struct usb_ep *ep;
+	struct gs_log_request *request;
 
 	if (!cons)
 		return;
-
 	spin_lock(&cons->lock);
-
-	req = cons->req;
-	ep = cons->console.data;
-	cons->req = NULL;
-
+	request = cons->request;
+	cons->request = NULL;
+	cons->host_open = false;
 	spin_unlock(&cons->lock);
 
-	if (!req)
-		return;
-
-	usb_ep_dequeue(ep, req);
-	gs_free_req(ep, req);
+	/* Endpoint disable gives back an in-flight request to its completion. */
+	if (request)
+		kref_put(&request->ref, gs_log_request_free);
 }
 
 static int gs_console_init(struct gs_port *port)
 {
 	struct gs_console *cons;
-	int err;
+	int ret = 0;
 
 	if (port->console)
 		return 0;
-
-	cons = kzalloc(sizeof(*port->console), GFP_KERNEL);
+	cons = kzalloc(sizeof(*cons), GFP_KERNEL);
 	if (!cons)
 		return -ENOMEM;
-
-	strcpy(cons->console.name, "ttyGS");
-	cons->console.write = gs_console_write;
-	cons->console.device = gs_console_device;
-	cons->console.flags = CON_PRINTBUFFER;
-	cons->console.index = port->port_num;
-
-	INIT_WORK(&cons->work, gs_console_work);
+	kref_init(&cons->ref);
 	spin_lock_init(&cons->lock);
-
-	err = kfifo_alloc(&cons->buf, GS_CONSOLE_BUF_SIZE, GFP_KERNEL);
-	if (err) {
-		pr_err("ttyGS%d: allocate console buffer failed\n", port->port_num);
-		kfree(cons);
-		return err;
-	}
-
-	port->console = cons;
-	register_console(&cons->console);
+	INIT_DELAYED_WORK(&cons->work, gs_console_work);
 
 	spin_lock_irq(&port->port_lock);
+	port->console = cons;
 	if (port->port_usb)
-		gs_console_connect(port);
+		ret = gs_console_connect(port);
+	if (ret)
+		port->console = NULL;
 	spin_unlock_irq(&port->port_lock);
+	if (ret)
+		kref_put(&cons->ref, gs_console_free);
 
-	return 0;
+	return ret;
 }
 
 static void gs_console_exit(struct gs_port *port)
@@ -1119,18 +1146,12 @@ static void gs_console_exit(struct gs_port *port)
 
 	if (!cons)
 		return;
-
-	unregister_console(&cons->console);
-
 	spin_lock_irq(&port->port_lock);
-	if (cons->req)
-		gs_console_disconnect(port);
-	spin_unlock_irq(&port->port_lock);
-
-	cancel_work_sync(&cons->work);
-	kfifo_free(&cons->buf);
-	kfree(cons);
+	gs_console_disconnect(port);
 	port->console = NULL;
+	spin_unlock_irq(&port->port_lock);
+	cancel_delayed_work_sync(&cons->work);
+	kref_put(&cons->ref, gs_console_free);
 }
 
 ssize_t gserial_set_console(unsigned char port_num, const char *page, size_t count)

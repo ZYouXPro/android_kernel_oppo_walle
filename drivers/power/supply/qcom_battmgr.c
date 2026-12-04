@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -333,6 +334,8 @@ struct qcom_battmgr {
 	struct qcom_battmgr_wireless wireless;
 
 	struct work_struct enable_work;
+	struct delayed_work martini_snapshot;
+	bool martini;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -737,6 +740,10 @@ static int qcom_battmgr_charge_control_thresholds_init(struct qcom_battmgr *batt
 	u8 en, end_soc, start_soc, delta_soc;
 
 	ret = nvmem_cell_read_u8(battmgr->dev->parent, "charge_limit_en", &en);
+	if (ret == -ENOENT || ret == -EINVAL) {
+		dev_dbg(battmgr->dev, "charge limit nvmem cells are absent\n");
+		return 0;
+	}
 	if (!ret && en != 0) {
 		ret = nvmem_cell_read_u8(battmgr->dev->parent, "charge_limit_end", &end_soc);
 		if (ret < 0)
@@ -991,6 +998,8 @@ static int qcom_battmgr_usb_sm8350_update(struct qcom_battmgr *battmgr,
 		return -EINVAL;
 
 	prop = sm8350_usb_prop_map[psp];
+	if (battmgr->martini && psp == POWER_SUPPLY_PROP_USB_TYPE)
+		prop = USB_ADAP_TYPE;
 
 	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, prop, 0);
@@ -1216,6 +1225,8 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		break;
 	case NOTIF_USB_PROPERTY:
 		power_supply_changed(battmgr->usb_psy);
+		if (battmgr->martini)
+			schedule_delayed_work(&battmgr->martini_snapshot, 3 * HZ);
 		break;
 	case NOTIF_WLS_PROPERTY:
 		power_supply_changed(battmgr->wls_psy);
@@ -1516,6 +1527,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		case USB_INPUT_CURR_LIMIT:
 			battmgr->usb.current_limit = le32_to_cpu(resp->intval.value);
 			break;
+		case USB_ADAP_TYPE:
 		case USB_TYPE:
 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
 			break;
@@ -1587,6 +1599,62 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 		qcom_battmgr_sm8350_callback(battmgr, data, len);
 }
 
+static void martini_battmgr_snapshot_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
+						  struct qcom_battmgr, martini_snapshot);
+	int online, type, voltage, input, limit, max, status, current_ua, temperature, charge;
+	bool connected;
+
+	mutex_lock(&battmgr->lock);
+	if (!READ_ONCE(battmgr->service_up)) {
+		mutex_unlock(&battmgr->lock);
+		return;
+	}
+
+	online = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, USB_ONLINE, 0);
+	if (online) {
+		mutex_unlock(&battmgr->lock);
+		dev_warn(battmgr->dev, "martini_charge: USB_ONLINE error %d\n", online);
+		return;
+	}
+	connected = battmgr->usb.online;
+	if (!connected) {
+		mutex_unlock(&battmgr->lock);
+		dev_info(battmgr->dev, "martini_charge: online=0\n");
+		return;
+	}
+
+	type = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, USB_ADAP_TYPE, 0);
+	voltage = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, USB_VOLT_NOW, 0);
+	input = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, USB_CURR_NOW, 0);
+	limit = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, USB_INPUT_CURR_LIMIT, 0);
+	max = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, USB_CURR_MAX, 0);
+	dev_info(battmgr->dev,
+		 "martini_charge: online=1 type=%u(%d) vbus_uv=%u(%d) input_ua=%u(%d) icl_ua=%u(%d) max_ua=%u(%d)\n",
+		 battmgr->usb.usb_type, type, battmgr->usb.voltage_now, voltage,
+		 battmgr->usb.current_now, input, battmgr->usb.current_limit, limit,
+		 battmgr->usb.current_max, max);
+
+	status = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_STATUS, 0);
+	current_ua = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CURR_NOW, 0);
+	temperature = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_TEMP, 0);
+	charge = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CHG_COUNTER, 0);
+	dev_info(battmgr->dev,
+		 "martini_charge: status=%u(%d) battery_ua=%d(%d) temp_decic=%u(%d) counter_uah=%u(%d)\n",
+		 battmgr->status.status, status, battmgr->status.current_now, current_ua,
+		 battmgr->status.temperature, temperature, battmgr->info.charge_count, charge);
+	mutex_unlock(&battmgr->lock);
+
+	/* Keep sampling while external power is present. */
+	schedule_delayed_work(&battmgr->martini_snapshot, 30 * HZ);
+}
+
+static void martini_battmgr_stop_snapshot(void *data)
+{
+	disable_delayed_work_sync(data);
+}
+
 static void qcom_battmgr_enable_worker(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
@@ -1597,9 +1665,13 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	};
 	int ret;
 
+	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+	mutex_unlock(&battmgr->lock);
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
+	if (battmgr->martini)
+		schedule_delayed_work(&battmgr->martini_snapshot, 3 * HZ);
 }
 
 static void qcom_battmgr_pdr_notify(void *priv, int state)
@@ -1629,6 +1701,9 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			      const struct auxiliary_device_id *id)
 {
 	const struct power_supply_desc *psy_desc;
+	const struct power_supply_desc *usb_desc = &sm8350_usb_psy_desc;
+	const struct power_supply_desc *wls_desc = &sm8350_wls_psy_desc;
+	struct power_supply_desc *stock_descs;
 	struct power_supply_config psy_cfg_supply = {};
 	struct power_supply_config psy_cfg = {};
 	const struct of_device_id *match;
@@ -1661,9 +1736,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		battmgr->variant = QCOM_BATTMGR_SM8350;
 
 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
-	if (ret < 0)
-		return dev_err_probe(dev, ret,
-				     "failed to init battery charge control thresholds\n");
+	if (ret < 0) {
+		dev_warn(dev, "charge limit nvmem unavailable: %d\n", ret);
+		ret = 0;
+	}
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
 	    battmgr->variant == QCOM_BATTMGR_X1E80100) {
@@ -1697,21 +1773,43 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		else
 			psy_desc = &sm8350_bat_psy_desc;
 
+		/* ColorOS expects the original SM8350 charger class names. */
+		battmgr->martini = battmgr->variant == QCOM_BATTMGR_SM8350 &&
+				    of_machine_is_compatible("oneplus,martini");
+		if (battmgr->martini) {
+			stock_descs = devm_kmalloc_array(dev, 3, sizeof(*stock_descs),
+							GFP_KERNEL);
+			if (!stock_descs)
+				return -ENOMEM;
+
+			stock_descs[0] = *psy_desc;
+			stock_descs[1] = *usb_desc;
+			stock_descs[2] = *wls_desc;
+			stock_descs[0].name = "battery";
+			stock_descs[1].name = "usb";
+			stock_descs[2].name = "wireless";
+			psy_desc = &stock_descs[0];
+			usb_desc = &stock_descs[1];
+			wls_desc = &stock_descs[2];
+		}
+
 		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
 		if (IS_ERR(battmgr->bat_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
 					     "failed to register battery power supply\n");
 
-		battmgr->usb_psy = devm_power_supply_register(dev, &sm8350_usb_psy_desc, &psy_cfg_supply);
+		battmgr->usb_psy = devm_power_supply_register(dev, usb_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->usb_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->usb_psy),
 					     "failed to register USB power supply\n");
 
-		battmgr->wls_psy = devm_power_supply_register(dev, &sm8350_wls_psy_desc, &psy_cfg_supply);
+		battmgr->wls_psy = devm_power_supply_register(dev, wls_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->wls_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
 	}
+
+	dev_info(dev, "SM8350 battery manager registered\n");
 
 	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
 						       qcom_battmgr_callback,
@@ -1719,6 +1817,14 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 						       battmgr);
 	if (IS_ERR(battmgr->client))
 		return PTR_ERR(battmgr->client);
+
+	if (battmgr->martini) {
+		INIT_DELAYED_WORK(&battmgr->martini_snapshot, martini_battmgr_snapshot_worker);
+		ret = devm_add_action_or_reset(dev, martini_battmgr_stop_snapshot,
+					       &battmgr->martini_snapshot);
+		if (ret)
+			return ret;
+	}
 
 	pmic_glink_client_register(battmgr->client);
 

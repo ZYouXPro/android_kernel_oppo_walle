@@ -24,6 +24,7 @@
 #include <linux/workqueue.h>
 #include <linux/highmem.h>
 #include <linux/firmware.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/file.h>
@@ -485,7 +486,8 @@ static const char * const fw_path[] = {
 	"/lib/firmware/updates/" UTS_RELEASE,
 	"/lib/firmware/updates",
 	"/lib/firmware/" UTS_RELEASE,
-	"/lib/firmware"
+	"/lib/firmware",
+	"/vendor/firmware_mnt/image",
 };
 
 static char strpath[PATH_SIZE * CUSTOM_FW_PATH_COUNT];
@@ -594,9 +596,21 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
 				maxlen = nt - fw_path[i];
 		}
 
-		len = snprintf(path, PATH_MAX, "%.*s/%s%s",
-			       maxlen, fw_path[i],
-			       fw_priv->fw_name, suffix);
+		if (i == ARRAY_SIZE(fw_path) - 1) {
+			static const char modem_prefix[] = "qcom/oneplus/martini/modem.";
+			const char *name = fw_priv->fw_name;
+
+			if (!of_machine_is_compatible("oneplus,martini") ||
+			    strncmp(name, modem_prefix, sizeof(modem_prefix) - 1))
+				continue;
+
+			len = snprintf(path, PATH_MAX, "%s/%s%s", fw_path[i],
+				       kbasename(name), suffix);
+		} else {
+			len = snprintf(path, PATH_MAX, "%.*s/%s%s",
+				       maxlen, fw_path[i],
+				       fw_priv->fw_name, suffix);
+		}
 		if (len >= PATH_MAX) {
 			rc = -ENAMETOOLONG;
 			break;

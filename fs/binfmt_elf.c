@@ -37,6 +37,8 @@
 #include <linux/elf-randomize.h>
 #include <linux/utsname.h>
 #include <linux/coredump.h>
+
+void martini_qseed_branch_install(struct linux_binprm *bprm, bool keymaster);
 #include <linux/sched.h>
 #include <linux/sched/coredump.h>
 #include <linux/sched/task_stack.h>
@@ -1002,6 +1004,9 @@ out_free_interp:
 				&arch_state);
 	if (retval)
 		goto out_free_dentry;
+
+	/* Diagnostic observation; a failure leaves exec unchanged. */
+	martini_qseed_branch_install(bprm, true);
 
 	/* Flush all traces of the currently running executable */
 	retval = begin_new_exec(bprm);

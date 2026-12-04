@@ -459,6 +459,7 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
 				      DEFAULT_RATELIMIT_BURST);
+	static atomic_t trace_budget = ATOMIC_INIT(24);
 	int idx = smmu_domain->cfg.cbndx;
 	int ret;
 
@@ -466,6 +467,11 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 
 	if (!(cfi.fsr & ARM_SMMU_CB_FSR_FAULT))
 		return IRQ_NONE;
+
+	if (atomic_dec_if_positive(&trace_budget) >= 0)
+		trace_printk("martini_smmu_fault device=%s irq=%d bank=%d sid=%#x iova=%#lx fsr=%#x fsynr=%#x\n",
+			     dev_name(smmu->dev), irq, idx, cfi.cbfrsynra,
+			     cfi.iova, cfi.fsr, cfi.fsynr);
 
 	ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova,
 		cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ);

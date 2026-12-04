@@ -5248,6 +5248,13 @@ try_onemore:
 		goto free_stats;
 	}
 
+	/* The audit reads inode folios through the initialized node inode. */
+	err = martini_f2fs_audit_checkpoint(sbi);
+	if (err) {
+		f2fs_err(sbi, "ColorOS checkpoint audit rejected mount: %d", err);
+		goto free_node_inode;
+	}
+
 	/* read root inode and dentry */
 	root = f2fs_iget(sb, F2FS_ROOT_INO(sbi));
 	if (IS_ERR(root)) {
@@ -5506,7 +5513,12 @@ free_sbi:
 
 static int f2fs_get_tree(struct fs_context *fc)
 {
-	return get_tree_bdev(fc, f2fs_fill_super);
+	int ret = get_tree_bdev(fc, f2fs_fill_super);
+
+	if (ret && fc->source)
+		pr_notice("MARTINI618 F2FS get_tree %s ret=%d\n",
+			  kbasename(fc->source), ret);
+	return ret;
 }
 
 static int f2fs_reconfigure(struct fs_context *fc)

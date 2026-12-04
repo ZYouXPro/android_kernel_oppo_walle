@@ -268,6 +268,8 @@ err_level:
 	return false;
 }
 
+#include "martini-f2fs-oplus-inode.inc"
+
 static bool sanity_check_inode(struct inode *inode, struct folio *node_folio)
 {
 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
@@ -307,7 +309,8 @@ static bool sanity_check_inode(struct inode *inode, struct folio *node_folio)
 				  __func__, inode->i_ino);
 			return false;
 		}
-		if (fi->i_extra_isize > F2FS_TOTAL_EXTRA_ATTR_SIZE ||
+		if ((fi->i_extra_isize > F2FS_TOTAL_EXTRA_ATTR_SIZE &&
+		     !martini_oplus_extra_size(sbi, fi->i_extra_isize)) ||
 			fi->i_extra_isize < F2FS_MIN_EXTRA_ATTR_SIZE ||
 			fi->i_extra_isize % sizeof(__le32)) {
 			f2fs_warn(sbi, "%s: inode (ino=%lx) has corrupted i_extra_isize: %d, max: %zu",
@@ -418,6 +421,7 @@ static int do_read_inode(struct inode *inode)
 	struct folio *node_folio;
 	struct f2fs_inode *ri;
 	projid_t i_projid;
+	int err;
 
 	/* Check if ino is within scope */
 	if (f2fs_check_nid_range(sbi, inode->i_ino))
@@ -477,12 +481,20 @@ static int do_read_inode(struct inode *inode)
 		fi->i_inline_xattr_size = 0;
 	}
 
+	err = martini_check_oplus_inode(sbi, ri, inode->i_ino);
+	if (err) {
+		f2fs_folio_put(node_folio, true);
+		return err;
+	}
 	if (!sanity_check_inode(inode, node_folio)) {
 		f2fs_folio_put(node_folio, true);
 		set_sbi_flag(sbi, SBI_NEED_FSCK);
 		f2fs_handle_error(sbi, ERROR_CORRUPTED_INODE);
 		return -EFSCORRUPTED;
 	}
+
+	if (martini_oplus_extra_size(sbi, fi->i_extra_isize))
+		pr_notice_once("MARTINI618 F2FS ColorOS 48-byte inode accepted\n");
 
 	/* check data exist */
 	if (f2fs_has_inline_data(inode) && !f2fs_exist_data(inode))

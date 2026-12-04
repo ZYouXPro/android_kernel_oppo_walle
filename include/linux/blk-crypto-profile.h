@@ -192,6 +192,10 @@ struct blk_crypto_profile {
 	struct blk_crypto_keyslot *slots;
 };
 
+bool blk_crypto_keyslot_matches(const struct blk_crypto_keyslot *slot,
+				const struct blk_crypto_profile *profile,
+				const struct blk_crypto_key *key);
+
 int blk_crypto_profile_init(struct blk_crypto_profile *profile,
 			    unsigned int num_slots);
 
@@ -202,6 +206,8 @@ int devm_blk_crypto_profile_init(struct device *dev,
 unsigned int blk_crypto_keyslot_index(struct blk_crypto_keyslot *slot);
 
 void blk_crypto_reprogram_all_keys(struct blk_crypto_profile *profile);
+int blk_crypto_clear_all_keyslots_checked(struct blk_crypto_profile *profile);
+int blk_crypto_reprogram_all_keys_checked(struct blk_crypto_profile *profile);
 
 void blk_crypto_profile_destroy(struct blk_crypto_profile *profile);
 

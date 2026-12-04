@@ -910,6 +910,24 @@ long drm_ioctl(struct file *filp,
 			     (long)old_encode_dev(file_priv->minor->kdev->devt),
 			     file_priv->authenticated, cmd, nr);
 
+	if (nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_ATOMIC)) {
+		static atomic_t trace_budget = ATOMIC_INIT(64);
+
+		if (atomic_dec_if_positive(&trace_budget) >= 0)
+			pr_info("martini_drm_atomic_dispatch driver=%s atomic=%d master=%d ret=%d\n",
+				     dev->driver->name, file_priv->atomic,
+				     drm_is_current_master(file_priv), retcode);
+	}
+
+	if (nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_ATOMIC)) {
+		static atomic_t trace_budget = ATOMIC_INIT(64);
+
+		if (atomic_dec_if_positive(&trace_budget) >= 0)
+			pr_info("martini_drm_atomic_dispatch driver=%s atomic=%d master=%d ret=%d\n",
+				dev->driver->name, file_priv->atomic,
+				drm_is_current_master(file_priv), retcode);
+	}
+
 	if (kdata != stack_kdata)
 		kfree(kdata);
 	if (retcode)

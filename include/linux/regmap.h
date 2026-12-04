@@ -1315,6 +1315,11 @@ int regmap_update_bits_base(struct regmap *map, unsigned int reg,
 			    unsigned int mask, unsigned int val,
 			    bool *change, bool async, bool force);
 
+int regmap_write_bits_hw(struct regmap *map, unsigned int reg,
+			 unsigned int mask, unsigned int val);
+int regmap_write_bits_readback(struct regmap *map, unsigned int reg,
+			       unsigned int mask, unsigned int val);
+
 static inline int regmap_update_bits(struct regmap *map, unsigned int reg,
 				     unsigned int mask, unsigned int val)
 {

@@ -344,6 +344,141 @@ static void dsi_pll_commit(struct dsi_pll_7nm *pll, struct dsi_pll_config *confi
 	       base + REG_DSI_7nm_PHY_PLL_CLOCK_INVERTERS_1);
 }
 
+/* MARTINI_STOCK_PLL_INIT_V1 */
+static void dsi_pll_7nm_stock_init(struct dsi_pll_7nm *pll)
+{
+	void __iomem *base = pll->phy->pll_base;
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_ANALOG_CONTROLS_ONE);
+	writel(0x0000003F, base + REG_DSI_7nm_PHY_PLL_INT_LOOP_SETTINGS);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_INT_LOOP_SETTINGS_TWO);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_ANALOG_CONTROLS_FOUR);
+	writel(0x00000080, base + REG_DSI_7nm_PHY_PLL_INT_LOOP_CONTROLS);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FREQ_UPDATE_CONTROL_OVERRIDES);
+	writel(0x00000010, base + REG_DSI_7nm_PHY_PLL_CMODE);
+	writel(0x00000020, base + REG_DSI_7nm_PHY_PLL_PSM_CTRL);
+	writel(0x00000010, base + REG_DSI_7nm_PHY_PLL_RSM_CTRL);
+	writel(0x00000002, base + REG_DSI_7nm_PHY_PLL_VCO_TUNE_MAP);
+	writel(0x0000001C, base + REG_DSI_7nm_PHY_PLL_PLL_CNTRL);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_CAL_TIMER_LOW);
+	writel(0x00000002, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_CAL_TIMER_HIGH);
+	writel(0x00000020, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_CAL_SETTINGS);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_MIN);
+	writel(0x000000FF, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_MAX);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_PFILT);
+	writel(0x0000000A, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_IFILT);
+	writel(0x00000025, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_CAL_SETTINGS_TWO);
+	writel(0x000000BA, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_CAL_SETTINGS_THREE);
+	writel(0x0000004F, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_CAL_SETTINGS_FOUR);
+	writel(0x0000000A, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_ICODE_HIGH);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_ICODE_LOW);
+	writel(0x0000000C, base + REG_DSI_7nm_PHY_PLL_FREQ_DETECT_SETTINGS_ONE);
+	writel(0x00000020, base + REG_DSI_7nm_PHY_PLL_FREQ_DETECT_THRESH);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FREQ_DET_REFCLK_HIGH);
+	writel(0x000000FF, base + REG_DSI_7nm_PHY_PLL_FREQ_DET_REFCLK_LOW);
+	writel(0x00000010, base + REG_DSI_7nm_PHY_PLL_FREQ_DET_PLLCLK_HIGH);
+	writel(0x00000046, base + REG_DSI_7nm_PHY_PLL_FREQ_DET_PLLCLK_LOW);
+	writel(0x00000054, base + REG_DSI_7nm_PHY_PLL_PLL_GAIN);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_ICODE_LOW);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_ICODE_HIGH);
+	writel(0x00000040, base + REG_DSI_7nm_PHY_PLL_LOCKDET);
+	writel(0x00000004, base + REG_DSI_7nm_PHY_PLL_FASTLOCK_CONTROL);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_PASS_OUT_OVERRIDE_ONE);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_PASS_OUT_OVERRIDE_TWO);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_CORE_OVERRIDE);
+	writel(0x00000010, base + REG_DSI_7nm_PHY_PLL_CORE_INPUT_OVERRIDE);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_RATE_CHANGE);
+	writel(0x00000008, base + REG_DSI_7nm_PHY_PLL_PLL_DIGITAL_TIMERS);
+	writel(0x00000008, base + REG_DSI_7nm_PHY_PLL_PLL_DIGITAL_TIMERS_TWO);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_DEC_FRAC_MUXES);
+	writel(0x00000003, base + REG_DSI_7nm_PHY_PLL_MASH_CONTROL);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_STEPSIZE_LOW);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_STEPSIZE_HIGH);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_DIV_PER_LOW);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_DIV_PER_HIGH);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_ADJPER_LOW);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_ADJPER_HIGH);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_MUX_CONTROL);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_STEPSIZE_LOW_1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_STEPSIZE_HIGH_1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_DIV_PER_LOW_1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_DIV_PER_HIGH_1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_ADJPER_LOW_1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_ADJPER_HIGH_1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_STEPSIZE_LOW_2);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_STEPSIZE_HIGH_2);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_DIV_PER_LOW_2);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_DIV_PER_HIGH_2);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_ADJPER_LOW_2);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_ADJPER_HIGH_2);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SSC_CONTROL);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
+	writel(0x00000040, base + REG_DSI_7nm_PHY_PLL_PLL_LOCKDET_RATE_1);
+	writel(0x00000040, base + REG_DSI_7nm_PHY_PLL_PLL_LOCKDET_RATE_2);
+	writel(0x0000000C, base + REG_DSI_7nm_PHY_PLL_PLL_PROP_GAIN_RATE_1);
+	writel(0x0000000A, base + REG_DSI_7nm_PHY_PLL_PLL_PROP_GAIN_RATE_2);
+	writel(0x000000C0, base + REG_DSI_7nm_PHY_PLL_PLL_BAND_SEL_RATE_1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_PLL_BAND_SEL_RATE_2);
+	writel(0x00000054, base + REG_DSI_7nm_PHY_PLL_PLL_INT_GAIN_IFILT_BAND_1);
+	writel(0x00000054, base + REG_DSI_7nm_PHY_PLL_PLL_INT_GAIN_IFILT_BAND_2);
+	writel(0x0000004C, base + REG_DSI_7nm_PHY_PLL_PLL_FL_INT_GAIN_PFILT_BAND_1);
+	writel(0x0000004C, base + REG_DSI_7nm_PHY_PLL_PLL_FL_INT_GAIN_PFILT_BAND_2);
+	writel(0x00000003, base + REG_DSI_7nm_PHY_PLL_PLL_FASTLOCK_EN_BAND);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FREQ_TUNE_ACCUM_INIT_MID);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FREQ_TUNE_ACCUM_INIT_HIGH);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FREQ_TUNE_ACCUM_INIT_MUX);
+	writel(0x00000080, base + REG_DSI_7nm_PHY_PLL_PLL_LOCK_OVERRIDE);
+	writel(0x00000006, base + REG_DSI_7nm_PHY_PLL_PLL_LOCK_DELAY);
+	writel(0x00000019, base + REG_DSI_7nm_PHY_PLL_PLL_LOCK_MIN_DELAY);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_CLOCK_INVERTERS);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SPARE_AND_JPC_OVERRIDES);
+	writel(0x00000040, base + REG_DSI_7nm_PHY_PLL_BIAS_CONTROL_1);
+	writel(0x00000020, base + REG_DSI_7nm_PHY_PLL_BIAS_CONTROL_2);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_ALOG_OBSV_BUS_CTRL_1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_COMMON_STATUS_ONE);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_COMMON_STATUS_TWO);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_BAND_SEL_CAL);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_ICODE_ACCUM_STATUS_HIGH);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FD_OUT_LOW);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FD_OUT_HIGH);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_PLL_MISC_CONFIG);
+	writel(0x00000002, base + REG_DSI_7nm_PHY_PLL_FLL_CONFIG);
+	writel(0x00000011, base + REG_DSI_7nm_PHY_PLL_FLL_FREQ_ACQ_TIME);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FLL_CODE0);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FLL_CODE1);
+	writel(0x00000080, base + REG_DSI_7nm_PHY_PLL_FLL_GAIN0);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FLL_GAIN1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SW_RESET);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_FAST_PWRUP);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_LOCKTIME0);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_LOCKTIME1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_DEBUG_BUS_SEL);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_DEBUG_BUS0);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_DEBUG_BUS1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_DEBUG_BUS2);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_DEBUG_BUS3);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_ANALOG_FLL_CONTROL_OVERRIDES);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_VCO_CONFIG);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_VCO_CAL_CODE1_MODE0_STATUS);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_VCO_CAL_CODE1_MODE1_STATUS);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_RESET_SM_STATUS);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_TDC_OFFSET);
+	writel(0x0000001D, base + REG_DSI_7nm_PHY_PLL_PS3_PWRDOWN_CONTROLS);
+	writel(0x0000001C, base + REG_DSI_7nm_PHY_PLL_PS4_PWRDOWN_CONTROLS);
+	writel(0x000000FF, base + REG_DSI_7nm_PHY_PLL_PLL_RST_CONTROLS);
+	writel(0x00000022, base + REG_DSI_7nm_PHY_PLL_GEAR_BAND_SELECT_CONTROLS);
+	writel(0x00000009, base + REG_DSI_7nm_PHY_PLL_PSM_CLK_CONTROLS);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES_2);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_VCO_CONFIG_1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_VCO_CONFIG_2);
+	writel(0x00000040, base + REG_DSI_7nm_PHY_PLL_CLOCK_INVERTERS_1);
+	writel(0x00000000, base + REG_DSI_7nm_PHY_PLL_CLOCK_INVERTERS_2);
+	writel(0x00000010, base + REG_DSI_7nm_PHY_PLL_CMODE_1);
+	writel(0x00000010, base + REG_DSI_7nm_PHY_PLL_CMODE_2);
+	writel(0x00000003, base + REG_DSI_7nm_PHY_PLL_ANALOG_CONTROLS_FIVE_2);
+	wmb();
+}
+
 static int dsi_pll_7nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
 				     unsigned long parent_rate)
 {
@@ -351,6 +486,7 @@ static int dsi_pll_7nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
 	struct dsi_pll_config config;
 
 	dsi_pll_enable_pll_bias(pll_7nm);
+	dsi_pll_7nm_stock_init(pll_7nm);
 	DBG("DSI PLL%d rate=%lu, parent's=%lu", pll_7nm->phy->id, rate,
 	    parent_rate);
 
@@ -506,6 +642,18 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 	 */
 	wmb();
 
+	pr_alert("martini_pll: before lock phy=%d rate=%llu ref=%lu ctrl0=%#x ctrl3=%#x mux=%#x status=%#x dec=%#x frac=%#x:%#x:%#x inv=%#x\n",
+		pll_7nm->phy->id, pll_7nm->vco_current_rate,
+		(unsigned long)VCO_REF_CLK_RATE,
+		readl(pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_0),
+		readl(pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_CTRL_3),
+		readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES),
+		readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_COMMON_STATUS_ONE),
+		readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_DECIMAL_DIV_START_1),
+		readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_FRAC_DIV_START_LOW_1),
+		readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_FRAC_DIV_START_MID_1),
+		readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_FRAC_DIV_START_HIGH_1),
+		readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_CLOCK_INVERTERS_1));
 	/* Check for PLL lock */
 	rc = dsi_pll_7nm_lock_status(pll_7nm);
 	if (rc) {
@@ -513,6 +661,9 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 		goto error;
 	}
 
+	pr_alert("martini_pll: lock complete phy=%d status=%#x\n",
+		pll_7nm->phy->id,
+		readl(pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_COMMON_STATUS_ONE));
 	pll_7nm->phy->pll_on = true;
 
 	/*
@@ -981,6 +1132,21 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 		return -EINVAL;
 	}
 
+	if (!phy->cphy_mode && clk_req->martini_dvt_timing) {
+		/* AMS662ZS01 DVT stock 60 Hz PHY timing at 1.1 Gbit/s. */
+		timing->clk_zero = 0x24;
+		timing->clk_prepare = 0x0a;
+		timing->clk_trail = 0x0a;
+		timing->hs_exit = 0x1a;
+		timing->hs_zero = 0x19;
+		timing->hs_prepare = 0x09;
+		timing->hs_trail = 0x0a;
+		timing->hs_rqst = 0x09;
+		timing->shared_timings.clk_pre = 0x1e;
+		timing->shared_timings.clk_post = 0x0f;
+		timing->shared_timings.clk_pre_inc_by_2 = false;
+	}
+
 	if (dsi_phy_hw_v4_0_is_pll_on(phy))
 		pr_warn("PLL turned on before configuring PHY\n");
 
@@ -1174,6 +1340,13 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 		writel(timing->shared_timings.clk_post,
 		       base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_13);
 	}
+
+	if (!phy->cphy_mode && clk_req->martini_dvt_timing)
+		trace_printk("martini_dsi_phy clk_zero=%#x hs_zero=%#x pre=%#x post=%#x\n",
+			     readl(base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_1),
+			     readl(base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_5),
+			     readl(base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_12),
+			     readl(base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_13));
 
 	/* DSI lane settings */
 	dsi_phy_hw_v4_0_lane_settings(phy);

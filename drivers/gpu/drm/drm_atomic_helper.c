@@ -1851,6 +1851,12 @@ int drm_atomic_helper_wait_for_fences(struct drm_device *dev,
 		 * still interrupt the operation. Instead of blocking until the
 		 * timer expires, make the wait interruptible.
 		 */
+		if (!strcmp(dev->driver->name, "msm_drm"))
+			trace_printk("martini_drm_acquire plane=%u driver=%s context=%llu seqno=%llu signaled=%d\n",
+				     plane->base.id,
+				     new_plane_state->fence->ops->get_driver_name(new_plane_state->fence),
+				     new_plane_state->fence->context, new_plane_state->fence->seqno,
+				     dma_fence_is_signaled(new_plane_state->fence));
 		ret = dma_fence_wait(new_plane_state->fence, pre_swap);
 		if (ret)
 			return ret;
@@ -2054,7 +2060,12 @@ static void commit_tail(struct drm_atomic_state *state)
 
 	drm_atomic_helper_wait_for_fences(dev, state, false);
 
+	if (!strcmp(dev->driver->name, "msm_drm"))
+		trace_printk("martini_drm_acquire_complete\n");
 	drm_atomic_helper_wait_for_dependencies(state);
+
+	if (!strcmp(dev->driver->name, "msm_drm"))
+		trace_printk("martini_drm_dependencies_complete\n");
 
 	/*
 	 * We cannot safely access new_crtc_state after
@@ -2369,6 +2380,50 @@ EXPORT_SYMBOL(drm_atomic_helper_commit);
  * drm_atomic_helper_setup_commit() for more details.
  */
 
+/*
+ * The original SDE driver waits for pending work on the same CRTC before
+ * admitting another nonblocking commit. Use the upstream flip completion
+ * for that wait and leave dispatch of the new commit asynchronous.
+ */
+static bool martini_sde_has_fence(struct drm_atomic_state *state)
+{
+	struct drm_connector_state *conn_state;
+	struct drm_crtc_state *crtc_state;
+	struct drm_connector *conn;
+	struct drm_crtc *crtc;
+	int i;
+
+	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
+		if (state->crtcs[i].sde_output_fence_ptr)
+			return true;
+
+	for_each_new_connector_in_state(state, conn, conn_state, i)
+		if (state->connectors[i].sde_retire_fence_ptr)
+			return true;
+
+	return false;
+}
+
+static int martini_sde_wait_flip(struct drm_crtc_commit *commit, bool wait_pending)
+{
+	long ret;
+
+	if (!commit || try_wait_for_completion(&commit->flip_done))
+		return 0;
+	if (!wait_pending)
+		return -EBUSY;
+
+	/* Allow about three frames at 60 Hz before returning a busy error. */
+	ret = wait_for_completion_interruptible_timeout(&commit->flip_done,
+							msecs_to_jiffies(50));
+	trace_printk("martini_sde_wait_flip crtc=%u result=%ld\n",
+		     commit->crtc ? commit->crtc->base.id : 0, ret);
+	if (ret < 0)
+		return ret;
+
+	return ret ? 0 : -EBUSY;
+}
+
 static int stall_checks(struct drm_crtc *crtc, bool nonblock)
 {
 	struct drm_crtc_commit *commit, *stall_commit = NULL;
@@ -2391,6 +2446,8 @@ static int stall_checks(struct drm_crtc *crtc, bool nonblock)
 					       "[CRTC:%d:%s] busy with a previous commit\n",
 					       crtc->base.id, crtc->name);
 
+				if (!strcmp(crtc->dev->driver->name, "msm_drm"))
+					trace_printk("martini_drm_busy crtc=%u\n", crtc->base.id);
 				return -EBUSY;
 			}
 		} else if (i == 1) {
@@ -2516,6 +2573,8 @@ int drm_atomic_helper_setup_commit(struct drm_atomic_state *state,
 	struct drm_plane_state *old_plane_state, *new_plane_state;
 	struct drm_crtc_commit *commit;
 	const struct drm_mode_config_helper_funcs *funcs;
+	bool wait_pending = nonblock && martini_sde_has_fence(state);
+
 	int i, ret;
 
 	funcs = state->dev->mode_config.helper_private;
@@ -2528,6 +2587,12 @@ int drm_atomic_helper_setup_commit(struct drm_atomic_state *state,
 		init_commit(commit, crtc);
 
 		new_crtc_state->commit = commit;
+
+		if (wait_pending) {
+			ret = martini_sde_wait_flip(old_crtc_state->commit, true);
+			if (ret)
+				return ret;
+		}
 
 		ret = stall_checks(crtc, nonblock);
 		if (ret)
@@ -2573,13 +2638,18 @@ int drm_atomic_helper_setup_commit(struct drm_atomic_state *state,
 		 * Userspace is not allowed to get ahead of the previous
 		 * commit with nonblocking ones.
 		 */
-		if (nonblock && old_conn_state->commit &&
-		    !try_wait_for_completion(&old_conn_state->commit->flip_done)) {
+		ret = nonblock ? martini_sde_wait_flip(old_conn_state->commit, wait_pending) : 0;
+		if (ret) {
+			static atomic_t trace_budget = ATOMIC_INIT(8);
+
+			if (!strcmp(conn->dev->driver->name, "msm_drm") &&
+			    atomic_dec_if_positive(&trace_budget) >= 0)
+				pr_info("martini_drm_busy conn=%u\n", conn->base.id);
 			drm_dbg_atomic(conn->dev,
 				       "[CONNECTOR:%d:%s] busy with a previous commit\n",
 				       conn->base.id, conn->name);
 
-			return -EBUSY;
+			return ret;
 		}
 
 		/* Always track connectors explicitly for e.g. link retraining. */
@@ -2595,13 +2665,18 @@ int drm_atomic_helper_setup_commit(struct drm_atomic_state *state,
 		 * Userspace is not allowed to get ahead of the previous
 		 * commit with nonblocking ones.
 		 */
-		if (nonblock && old_plane_state->commit &&
-		    !try_wait_for_completion(&old_plane_state->commit->flip_done)) {
+		ret = nonblock ? martini_sde_wait_flip(old_plane_state->commit, wait_pending) : 0;
+		if (ret) {
+			static atomic_t trace_budget = ATOMIC_INIT(8);
+
+			if (!strcmp(plane->dev->driver->name, "msm_drm") &&
+			    atomic_dec_if_positive(&trace_budget) >= 0)
+				pr_info("martini_drm_busy plane=%u\n", plane->base.id);
 			drm_dbg_atomic(plane->dev,
 				       "[PLANE:%d:%s] busy with a previous commit\n",
 				       plane->base.id, plane->name);
 
-			return -EBUSY;
+			return ret;
 		}
 
 		/* Always track planes explicitly for async pageflip support. */

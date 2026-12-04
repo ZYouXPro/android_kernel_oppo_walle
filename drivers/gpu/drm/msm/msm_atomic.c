@@ -4,6 +4,8 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/of.h>
+
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_vblank.h>
 
@@ -219,6 +221,11 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	unsigned crtc_mask = get_crtc_mask(state);
 	bool async = can_do_async(state, &async_crtc);
 
+	static atomic_t martini_commit_log_budget = ATOMIC_INIT(16);
+
+	if (atomic_dec_if_positive(&martini_commit_log_budget) >= 0)
+		pr_alert("martini_commit: tail async=%d mask=%#x\n",
+			     async, crtc_mask);
 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
 
 	kms->funcs->enable_commit(kms);

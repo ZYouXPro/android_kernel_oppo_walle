@@ -4046,12 +4046,26 @@ int do_mount(const char *dev_name, const char __user *dir_name,
 		const char *type_page, unsigned long flags, void *data_page)
 {
 	struct path path __free(path_put) = {};
+	char target[32];
+	const char *name;
+	bool trace_data = false;
 	int ret;
 
 	ret = user_path_at(AT_FDCWD, dir_name, LOOKUP_FOLLOW, &path);
 	if (ret)
 		return ret;
-	return path_mount(dev_name, &path, type_page, flags, data_page);
+	if (type_page && !strcmp(type_page, "f2fs")) {
+		name = d_path(&path, target, sizeof(target));
+		trace_data = !IS_ERR(name) && !strcmp(name, "/data");
+	}
+	if (trace_data)
+		pr_notice("MARTINI618 data mount start %s %s\n",
+			  dev_name ? kbasename(dev_name) : "?", flags & MS_RDONLY ? "ro" : "rw");
+	ret = path_mount(dev_name, &path, type_page, flags, data_page);
+	if (trace_data)
+		pr_notice("MARTINI618 data mount result %s %s ret=%d\n",
+			  dev_name ? kbasename(dev_name) : "?", flags & MS_RDONLY ? "ro" : "rw", ret);
+	return ret;
 }
 
 static struct ucounts *inc_mnt_namespaces(struct user_namespace *ns)

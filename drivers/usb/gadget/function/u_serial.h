@@ -67,6 +67,9 @@ void gserial_free_line(unsigned char port_line);
 ssize_t gserial_set_console(unsigned char port_num, const char *page, size_t count);
 ssize_t gserial_get_console(unsigned char port_num, char *page);
 
+void gserial_console_dtr(struct gserial *gser, bool asserted);
+#else
+static inline void gserial_console_dtr(struct gserial *gser, bool asserted) { }
 #endif /* CONFIG_U_SERIAL_CONSOLE */
 
 /* connect/disconnect is handled by individual functions */

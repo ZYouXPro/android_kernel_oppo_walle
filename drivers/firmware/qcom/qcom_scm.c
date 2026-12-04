@@ -2489,3 +2489,7 @@ subsys_initcall(qcom_scm_init);
 
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. SCM driver");
 MODULE_LICENSE("GPL v2");
+
+#ifdef CONFIG_MARTINI_QSEECOM
+#include "martini-qseecom-scm.inc"
+#endif

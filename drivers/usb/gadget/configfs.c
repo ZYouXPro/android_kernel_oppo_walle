@@ -12,6 +12,9 @@
 #include "configfs.h"
 #include "u_os_desc.h"
 #include "android_configfs_uevent.h"
+#include "function/u_serial.h"
+
+extern void martini_gserial_handoff(void);
 
 static int check_user_usb_string(const char *name,
 		struct usb_gadget_strings *stringtab_dev)
@@ -73,6 +76,9 @@ struct config_usb_cfg {
 	struct list_head string_list;
 	struct usb_configuration c;
 	struct list_head func_list;
+	/* Private diagnostic function: not part of userspace's symlink list. */
+	struct usb_function_instance *martini_acm_instance;
+	struct usb_function *martini_acm;
 	struct usb_gadget_strings *gstrings[MAX_USB_STRING_LANGS + 1];
 };
 
@@ -269,6 +275,8 @@ static int unregister_gadget(struct gadget_info *gi)
 	return 0;
 }
 
+void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
+
 static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 		const char *page, size_t len)
 {
@@ -301,8 +309,10 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 			ret = -EBUSY;
 			goto err;
 		}
+		martini_gserial_handoff();
 		gi->composite.gadget_driver.udc_name = name;
 		ret = usb_gadget_register_driver(&gi->composite.gadget_driver);
+		martini_probe_note(13, "Gadget bind", name, ret);
 		if (ret) {
 			gi->composite.gadget_driver.udc_name = NULL;
 			goto err;
@@ -1585,6 +1595,52 @@ int composite_dev_prepare(struct usb_composite_driver *composite,
 int composite_os_desc_req_prepare(struct usb_composite_dev *cdev,
 				  struct usb_ep *ep0);
 
+/* Append ACM after the original functions so ADB/fastboot keep their
+ * interface numbers and Microsoft OS descriptors. Lifetime is one binding;
+ * purge removes it before moving userspace functions back to func_list.
+ */
+static int martini_configfs_add_acm(struct gadget_info *gi,
+				    struct config_usb_cfg *cfg)
+{
+	struct usb_function_instance *fi;
+	struct usb_function *f;
+	struct f_serial_opts *opts;
+	int ret;
+
+	if (strcmp(gi->composite.name, "g1"))
+		return 0;
+	list_for_each_entry(f, &cfg->c.functions, list)
+		if (!strcmp(f->name, "acm"))
+			return 0;
+
+	fi = usb_get_function_instance("acm");
+	if (IS_ERR(fi))
+		return PTR_ERR(fi);
+	opts = container_of(fi, struct f_serial_opts, func_inst);
+	ret = gserial_set_console(opts->port_num, "1", 1);
+	if (ret < 0)
+		goto put_instance;
+	f = usb_get_function(fi);
+	if (IS_ERR(f)) {
+		ret = PTR_ERR(f);
+		goto put_instance;
+	}
+	ret = usb_add_function(&cfg->c, f);
+	if (ret) {
+		usb_put_function(f);
+		goto put_instance;
+	}
+	cfg->martini_acm_instance = fi;
+	cfg->martini_acm = f;
+	pr_notice("MARTINI618 USB: configfs %s/%u + printk ACM ttyGS%u\n",
+		  gi->composite.name, cfg->c.bConfigurationValue, opts->port_num);
+	return 0;
+
+put_instance:
+	usb_put_function_instance(fi);
+	return ret;
+}
+
 static void purge_configs_funcs(struct gadget_info *gi)
 {
 	struct usb_configuration	*c;
@@ -1594,6 +1650,14 @@ static void purge_configs_funcs(struct gadget_info *gi)
 		struct config_usb_cfg *cfg;
 
 		cfg = container_of(c, struct config_usb_cfg, c);
+
+		if (cfg->martini_acm) {
+			usb_remove_function(c, cfg->martini_acm);
+			usb_put_function(cfg->martini_acm);
+			usb_put_function_instance(cfg->martini_acm_instance);
+			cfg->martini_acm = NULL;
+			cfg->martini_acm_instance = NULL;
+		}
 
 		list_for_each_entry_safe_reverse(f, tmp, &c->functions, list) {
 
@@ -1772,6 +1836,15 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
 		otg_desc[1] = NULL;
 	}
 
+	if (!strcmp(gi->composite.name, "g1")) {
+		cdev->desc.idVendor = cpu_to_le16(0x1d6b);
+		cdev->desc.idProduct = cpu_to_le16(0x0104);
+		cdev->desc.bDeviceClass = USB_CLASS_MISC;
+		cdev->desc.bDeviceSubClass = 2;
+		cdev->desc.bDeviceProtocol = 1;
+		pr_notice("MARTINI618 USB: composite diagnostics 1d6b:0104\n");
+	}
+
 	/* Go through all configs, attach all functions */
 	list_for_each_entry(c, &gi->cdev.configs, list) {
 		struct config_usb_cfg *cfg;
@@ -1811,6 +1884,9 @@ static int configfs_composite_bind(struct usb_gadget *gadget,
 				goto err_purge_funcs;
 			}
 		}
+		ret = martini_configfs_add_acm(gi, cfg);
+		if (ret)
+			goto err_purge_funcs;
 		ret = usb_gadget_check_config(cdev->gadget);
 		if (ret)
 			goto err_purge_funcs;

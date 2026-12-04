@@ -14,6 +14,8 @@
 
 #include "clk-branch.h"
 
+void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
+
 static bool clk_branch_in_hwcg_mode(const struct clk_branch *br)
 {
 	u32 val;
@@ -84,6 +86,7 @@ static int clk_branch_wait(const struct clk_branch *br, bool enabling,
 				return 0;
 			udelay(1);
 		}
+		martini_probe_note(5, enabling ? "CLK STUCK OFF" : "CLK STUCK ON", name, -EBUSY);
 		WARN(1, "%s status stuck at 'o%s'", name,
 				enabling ? "ff" : "n");
 		return -EBUSY;
@@ -148,6 +151,7 @@ static int clk_branch2_mem_enable(struct clk_hw *hw)
 	ret = regmap_read_poll_timeout(branch.clkr.regmap, mem_br->mem_ack_reg,
 				       val, val & mem_br->mem_enable_ack_mask, 0, 200);
 	if (ret) {
+		martini_probe_note(5, "CLK MEM ACK", clk_hw_get_name(&branch.clkr.hw), ret);
 		WARN(1, "%s mem enable failed\n", clk_hw_get_name(&branch.clkr.hw));
 		return ret;
 	}

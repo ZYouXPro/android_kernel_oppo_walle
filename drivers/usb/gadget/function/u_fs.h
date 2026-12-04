@@ -275,6 +275,7 @@ struct ffs_data {
 
 	struct eventfd_ctx *ffs_eventfd;
 	struct workqueue_struct *io_completion_wq;
+	struct wakeup_source *adb_wakeup;
 	bool no_disconnect;
 	struct work_struct reset_work;
 

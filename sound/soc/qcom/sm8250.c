@@ -178,6 +178,34 @@ static void sm8250_add_be_ops(struct snd_soc_card *card)
 	}
 }
 
+#define MARTINI_CVD_VERSION_SIZE 31
+
+static int martini_cvd_version_info(struct snd_kcontrol *control,
+				    struct snd_ctl_elem_info *info)
+{
+	info->type = SNDRV_CTL_ELEM_TYPE_BYTES;
+	info->count = MARTINI_CVD_VERSION_SIZE;
+	return 0;
+}
+
+static int martini_cvd_version_get(struct snd_kcontrol *control,
+				   struct snd_ctl_elem_value *value)
+{
+	/* Match the stock fallback until the MVM version query is ported. */
+	static const char fallback[MARTINI_CVD_VERSION_SIZE] = "0.0";
+
+	memcpy(value->value.bytes.data, fallback, sizeof(fallback));
+	return 0;
+}
+
+static const struct snd_kcontrol_new martini_cvd_version = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "CVD Version",
+	.access = SNDRV_CTL_ELEM_ACCESS_READ,
+	.info = martini_cvd_version_info,
+	.get = martini_cvd_version_get,
+};
+
 static int sm8250_platform_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card;
@@ -203,6 +231,10 @@ static int sm8250_platform_probe(struct platform_device *pdev)
 		return ret;
 
 	card->driver_name = of_device_get_match_data(dev);
+	if (of_device_is_compatible(dev->of_node, "oneplus,martini-sndcard")) {
+		card->controls = &martini_cvd_version;
+		card->num_controls = 1;
+	}
 	sm8250_add_be_ops(card);
 	return devm_snd_soc_register_card(dev, card);
 }
@@ -213,6 +245,7 @@ static const struct of_device_id snd_sm8250_dt_match[] = {
 	{ .compatible = "qcom,qrb4210-rb2-sndcard", .data = "sm4250" },
 	{ .compatible = "qcom,qrb5165-rb5-sndcard", .data = "sm8250" },
 	{ .compatible = "qcom,sm8250-sndcard", .data = "sm8250" },
+	{ .compatible = "oneplus,martini-sndcard", .data = "sm8350" },
 	{}
 };
 

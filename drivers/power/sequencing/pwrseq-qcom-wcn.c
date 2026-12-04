@@ -321,6 +321,23 @@ static const char *const pwrseq_wcn7850_vregs[] = {
 	"vddrfa1p8",
 };
 
+static const char *const pwrseq_qca6490_vregs[] = {
+	"vdd-wlan-aon",
+	"vdd-wlan-dig",
+	"vdd-wlan-io",
+	"vdd-wlan-rfa1",
+	"vdd-wlan-rfa2",
+	"wlan-ant-switch",
+};
+
+static const struct pwrseq_qcom_wcn_pdata pwrseq_qca6490_of_data = {
+	.vregs = pwrseq_qca6490_vregs,
+	.num_vregs = ARRAY_SIZE(pwrseq_qca6490_vregs),
+	.pwup_delay_ms = 50,
+	.gpio_enable_delay_ms = 5,
+	.targets = pwrseq_qcom_wcn6855_targets,
+};
+
 static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn7850_of_data = {
 	.vregs = pwrseq_wcn7850_vregs,
 	.num_vregs = ARRAY_SIZE(pwrseq_wcn7850_vregs),
@@ -340,6 +357,11 @@ static int pwrseq_qcom_wcn_match(struct pwrseq_device *pwrseq,
 	 * 'vddaon-supply' property and whether it leads us to the right
 	 * device.
 	 */
+	if (ctx->pdata == &pwrseq_qca6490_of_data &&
+	    (of_device_is_compatible(dev_node, "qcom,qca6490") ||
+	     of_device_is_compatible(dev_node, "qcom,qca6490-bt")))
+		return PWRSEQ_MATCH_OK;
+
 	if (!of_property_present(dev_node, "vddaon-supply"))
 		return PWRSEQ_NO_MATCH;
 
@@ -435,6 +457,8 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 	config.match = pwrseq_qcom_wcn_match;
 	config.targets = ctx->pdata->targets;
 
+	dev_info(dev, "QCA6490/WCN6855 power sequencer registered\n");
+
 	ctx->pwrseq = devm_pwrseq_device_register(dev, &config);
 	if (IS_ERR(ctx->pwrseq))
 		return dev_err_probe(dev, PTR_ERR(ctx->pwrseq),
@@ -459,6 +483,10 @@ static const struct of_device_id pwrseq_qcom_wcn_of_match[] = {
 	{
 		.compatible = "qcom,wcn6750-pmu",
 		.data = &pwrseq_wcn6750_of_data,
+	},
+	{
+		.compatible = "qcom,qca6490-pwrseq",
+		.data = &pwrseq_qca6490_of_data,
 	},
 	{ }
 };

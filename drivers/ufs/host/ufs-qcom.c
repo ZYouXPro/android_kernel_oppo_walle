@@ -156,13 +156,17 @@ static void ufs_qcom_config_ice_allocator(struct ufs_qcom_host *host)
 	ufshcd_writel(hba, config, REG_UFS_MEM_ICE_NUM_CORE);
 }
 
+static const struct blk_crypto_ll_ops ufs_qcom_crypto_ops;
+#include "../core/ufshcd-priv.h"
+#include "../core/martini-ufs-crypto-recovery.inc"
+#include "../../soc/qcom/martini-hwkm-v1.h"
+#include "martini-ufs-hwkm-v1.inc"
+
 static inline void ufs_qcom_ice_enable(struct ufs_qcom_host *host)
 {
 	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
 		qcom_ice_enable(host->ice);
 }
-
-static const struct blk_crypto_ll_ops ufs_qcom_crypto_ops; /* forward decl */
 
 static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 {
@@ -174,6 +178,11 @@ static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 	union ufs_crypto_cap_entry cap;
 	int err;
 	int i;
+
+	if (of_property_present(dev->of_node, "oneplus,martini-hwkm-v1")) {
+		err = martini_ufs_hwkm_init(host);
+		return err ? dev_err_probe(dev, err, "HWKM v1 UFS setup\n") : 0;
+	}
 
 	ice = devm_of_qcom_ice_get(dev);
 	if (ice == ERR_PTR(-EOPNOTSUPP)) {
@@ -223,7 +232,7 @@ static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 
 static inline int ufs_qcom_ice_resume(struct ufs_qcom_host *host)
 {
-	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
+	if (!host->martini_hwkm && (host->hba->caps & UFSHCD_CAP_CRYPTO))
 		return qcom_ice_resume(host->ice);
 
 	return 0;
@@ -231,7 +240,7 @@ static inline int ufs_qcom_ice_resume(struct ufs_qcom_host *host)
 
 static inline int ufs_qcom_ice_suspend(struct ufs_qcom_host *host)
 {
-	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
+	if (!host->martini_hwkm && (host->hba->caps & UFSHCD_CAP_CRYPTO))
 		return qcom_ice_suspend(host->ice);
 
 	return 0;
@@ -246,7 +255,10 @@ static int ufs_qcom_ice_keyslot_program(struct blk_crypto_profile *profile,
 	int err;
 
 	ufshcd_hold(hba);
-	err = qcom_ice_program_key(host->ice, slot, key);
+	if (host->martini_hwkm)
+		err = martini_ufs_hwkm_program(host, key, slot);
+	else
+		err = qcom_ice_program_key(host->ice, slot, key);
 	ufshcd_release(hba);
 	return err;
 }
@@ -260,7 +272,10 @@ static int ufs_qcom_ice_keyslot_evict(struct blk_crypto_profile *profile,
 	int err;
 
 	ufshcd_hold(hba);
-	err = qcom_ice_evict_key(host->ice, slot);
+	if (host->martini_hwkm)
+		err = martini_ufs_hwkm_commit(host, martini_hwkm_v1_evict(host->martini_hwkm, slot));
+	else
+		err = qcom_ice_evict_key(host->ice, slot);
 	ufshcd_release(hba);
 	return err;
 }
@@ -272,6 +287,9 @@ static int ufs_qcom_ice_derive_sw_secret(struct blk_crypto_profile *profile,
 	struct ufs_hba *hba = ufs_hba_from_crypto_profile(profile);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
+	if (host->martini_hwkm)
+		return martini_ufs_hwkm_commit(host,
+			martini_hwkm_v1_derive(host->martini_hwkm, eph_key, eph_key_size, sw_secret));
 	return qcom_ice_derive_sw_secret(host->ice, eph_key, eph_key_size,
 					 sw_secret);
 }
@@ -608,6 +626,11 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 		/* check if UFS PHY moved from DISABLED to HIBERN8 */
 		err = ufs_qcom_check_hibern8(hba);
 		ufs_qcom_enable_hw_clk_gating(hba);
+		if (host->martini_hwkm) {
+			if (err)
+				return err;
+			return martini_ufs_hwkm_enable(host);
+		}
 		ufs_qcom_ice_enable(host);
 		ufs_qcom_config_ice_allocator(host);
 		break;
@@ -732,6 +755,8 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
+	if (host->martini_hwkm && status == PRE_CHANGE && pm_op != UFS_SHUTDOWN_PM)
+		return -EBUSY;
 	if (status == PRE_CHANGE)
 		return 0;
 

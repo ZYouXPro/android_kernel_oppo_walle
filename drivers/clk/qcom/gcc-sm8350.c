@@ -1675,6 +1675,7 @@ static struct clk_branch gcc_gpu_snoc_dvm_gfx_clk = {
 		.enable_mask = BIT(0),
 		.hw.init = &(struct clk_init_data){
 			.name = "gcc_gpu_snoc_dvm_gfx_clk",
+			.flags = CLK_DONT_HOLD_STATE,
 			.ops = &clk_branch2_aon_ops,
 		},
 	},
@@ -3822,7 +3823,9 @@ static int gcc_sm8350_probe(struct platform_device *pdev)
 	/* FORCE_MEM_CORE_ON for ufs phy ice core clocks */
 	regmap_update_bits(regmap, gcc_ufs_phy_ice_core_clk.halt_reg, BIT(14), BIT(14));
 
-	return qcom_cc_really_probe(&pdev->dev, &gcc_sm8350_desc, regmap);
+	ret = qcom_cc_really_probe(&pdev->dev, &gcc_sm8350_desc, regmap);
+	dev_info(&pdev->dev, "MARTINI618 GCC probe returned %d\n", ret);
+	return ret;
 }
 
 static struct platform_driver gcc_sm8350_driver = {

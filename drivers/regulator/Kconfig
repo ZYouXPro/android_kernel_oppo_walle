@@ -1818,4 +1818,10 @@ config REGULATOR_QCOM_LABIBB
 	  boost regulator and IBB can be used as a negative boost regulator
 	  for LCD display panel.
 
+config REGULATOR_QPNP_AMOLED
+	tristate "Qualcomm QPNP AMOLED bias regulator support"
+	depends on SPMI
+	help
+	  Support the OLEDB, AB, and IBB bias supplies on Qualcomm PMICs.
+
 endif

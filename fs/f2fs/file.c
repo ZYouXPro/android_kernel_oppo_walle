@@ -2740,10 +2740,14 @@ static int f2fs_ioc_get_encryption_policy_ex(struct file *filp,
 
 static int f2fs_ioc_add_encryption_key(struct file *filp, unsigned long arg)
 {
+	int ret;
+
 	if (!f2fs_sb_has_encrypt(F2FS_I_SB(file_inode(filp))))
 		return -EOPNOTSUPP;
 
-	return fscrypt_ioctl_add_key(filp, (void __user *)arg);
+	ret = fscrypt_ioctl_add_key(filp, (void __user *)arg);
+	pr_notice("MARTINI618 F2FS add-key %s ret=%d\n", file_inode(filp)->i_sb->s_id, ret);
+	return ret;
 }
 
 static int f2fs_ioc_remove_encryption_key(struct file *filp, unsigned long arg)

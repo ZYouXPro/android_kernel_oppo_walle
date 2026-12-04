@@ -25,6 +25,7 @@
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
+#include <linux/workqueue.h>
 
 #include "qcom_common.h"
 #include "qcom_pil_info.h"
@@ -66,6 +67,8 @@ struct qcom_pas {
 	struct rproc *rproc;
 
 	struct qcom_q6v5 q6v5;
+	struct delayed_work modem_start_work;
+	unsigned long modem_start_deadline;
 
 	struct clk *xo;
 	struct clk *aggre2_clk;
@@ -676,6 +679,27 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
 	}
 }
 
+static void martini_modem_start(struct work_struct *work)
+{
+	struct qcom_pas *pas = container_of(to_delayed_work(work),
+					    struct qcom_pas, modem_start_work);
+	const struct firmware *fw;
+	int ret;
+
+	/* Android mounts modem_a read-only after the kernel starts. */
+	ret = request_firmware_direct(&fw, pas->rproc->firmware, &pas->rproc->dev);
+	if (ret == -ENOENT && time_before(jiffies, pas->modem_start_deadline)) {
+		schedule_delayed_work(&pas->modem_start_work, msecs_to_jiffies(1000));
+		return;
+	}
+	if (!ret) {
+		ret = rproc_boot(pas->rproc);
+		release_firmware(fw);
+	}
+	if (ret)
+		dev_err(pas->dev, "Martini modem start failed: %d\n", ret);
+}
+
 static int qcom_pas_probe(struct platform_device *pdev)
 {
 	const struct qcom_pas_data *desc;
@@ -722,6 +746,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	pas = rproc->priv;
 	pas->dev = &pdev->dev;
 	pas->rproc = rproc;
+	INIT_DELAYED_WORK(&pas->modem_start_work, martini_modem_start);
 	pas->minidump_id = desc->minidump_id;
 	pas->pas_id = desc->pas_id;
 	pas->lite_pas_id = desc->lite_pas_id;
@@ -783,6 +808,12 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (ret)
 		goto remove_ssr_sysmon;
 
+	if (of_machine_is_compatible("oneplus,martini") &&
+	    of_device_is_compatible(pdev->dev.of_node, "qcom,sm8350-mpss-pas")) {
+		pas->modem_start_deadline = jiffies + msecs_to_jiffies(35000);
+		schedule_delayed_work(&pas->modem_start_work, msecs_to_jiffies(8000));
+	}
+
 	return 0;
 
 remove_ssr_sysmon:
@@ -807,6 +838,7 @@ static void qcom_pas_remove(struct platform_device *pdev)
 {
 	struct qcom_pas *pas = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&pas->modem_start_work);
 	rproc_del(pas->rproc);
 
 	qcom_q6v5_deinit(&pas->q6v5);

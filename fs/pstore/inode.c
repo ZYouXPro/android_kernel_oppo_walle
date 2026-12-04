@@ -523,3 +523,105 @@ void __exit pstore_exit_fs(void)
 	unregister_filesystem(&pstore_fs_type);
 	sysfs_remove_mount_point(fs_kobj, "pstore");
 }
+
+/* MARTINI_PSTORE_DUMP_V1 */
+
+/*
+ * Diagnostic-only helper.  A failed experimental kernel may not initialize
+ * the USB console, but it can still leave a ramoops record behind.  Dump the
+ * tail of the newest dmesg records into the normal kernel log so the next
+ * working kernel can return them over the existing USB printk channel.
+ */
+#define MARTINI_PSTORE_DUMP_LIMIT (1024U * 1024U)
+#define MARTINI_PSTORE_MAX_RECORDS 16
+
+static int __init martini_pstore_dump_last_boot(void)
+{
+	struct pstore_record record;
+	void __iomem *checkpoint = ioremap(0xe9cb7000, 16);
+	u64 first, fdt;
+	ssize_t size;
+	unsigned int record_count = 0;
+	int rc;
+
+	if (!psinfo) {
+		pr_info("MARTINI_PSTORE: no backend registered\n");
+		return 0;
+	}
+	if (IS_ERR(checkpoint)) {
+		pr_info("MARTINI_PSTORE_CHECKPOINT: map failed %ld\n",
+			PTR_ERR(checkpoint));
+		return 0;
+	}
+	first = readq(checkpoint);
+	fdt = readq(checkpoint + 8);
+	pr_info("MARTINI_PSTORE_CHECKPOINT: first=%#llx fdt=%#llx\n",
+		first, fdt);
+	if (!psinfo->open || !psinfo->read) {
+		pr_info("MARTINI_PSTORE: backend %s has no read callbacks\n",
+			psinfo->name ?: "unknown");
+		return 0;
+	}
+
+	pr_info("MARTINI_PSTORE: dumping backend=%s\n",
+		psinfo->name ?: "unknown");
+	rc = psinfo->open(psinfo);
+	if (rc) {
+		pr_info("MARTINI_PSTORE: open failed rc=%d\n", rc);
+		return 0;
+	}
+
+	while (record_count++ < MARTINI_PSTORE_MAX_RECORDS) {
+		ssize_t offset;
+		ssize_t start = 0;
+
+		memset(&record, 0, sizeof(record));
+		record.psi = psinfo;
+		size = psinfo->read(&record);
+		if (size <= 0)
+			break;
+
+		pr_info("MARTINI_PSTORE_RECORD: type=%d id=%llu size=%zd compressed=%u reason=%d\n",
+			record.type, record.id, size, record.compressed,
+			record.reason);
+		if (record.compressed || !record.buf ||
+		    record.type != PSTORE_TYPE_DMESG) {
+			kvfree(record.buf);
+			continue;
+		}
+
+		if (size > MARTINI_PSTORE_DUMP_LIMIT) {
+			start = size - MARTINI_PSTORE_DUMP_LIMIT;
+			while (start < size && record.buf[start - 1] != '\n')
+				start++;
+		}
+		pr_info("MARTINI_PSTORE_TEXT_BEGIN: id=%llu offset=%zd size=%zd\n",
+			record.id, start, size);
+		offset = start;
+		while (offset < size) {
+			const char *line = record.buf + offset;
+			const char *newline =
+				memchr(line, '\n', size - offset);
+			size_t line_size = newline ?
+				(size_t)(newline - line) + 1 :
+				(size_t)(size - offset);
+
+			if (line_size > 900)
+				line_size = 900;
+			printk(KERN_INFO "MARTINI_PSTORE_TEXT: %.*s",
+			       (int)line_size, line);
+			offset += line_size;
+		}
+		pr_info("MARTINI_PSTORE_TEXT_END: id=%llu\n", record.id);
+		kvfree(record.buf);
+	}
+
+	if (psinfo->close)
+		psinfo->close(psinfo);
+	iounmap(checkpoint);
+	pr_info("MARTINI_PSTORE: dump complete records=%u\n",
+		record_count - 1);
+	return 0;
+}
+late_initcall_sync(martini_pstore_dump_last_boot);
+

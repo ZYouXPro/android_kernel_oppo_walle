@@ -34,7 +34,19 @@
 #include <linux/mnt_idmapping.h>
 #include <linux/filelock.h>
 
+#include <linux/delay.h>
+#include <linux/jiffies.h>
 #include "internal.h"
+
+void martini_qseed_user_path(const char __user *name, char op, int ret);
+
+struct file *martini_qseed_ssd_retry(const char *name, const struct open_how *how,
+				   struct file *original);
+
+void martini_hal_open(const char *name, int ret);
+
+void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
+
 #include <trace/hooks/syscall_check.h>
 
 int do_truncate(struct mnt_idmap *idmap, struct dentry *dentry,
@@ -534,6 +546,7 @@ out:
 	if (old_cred)
 		put_cred(revert_creds(old_cred));
 
+	martini_qseed_user_path(filename, 'A', res);
 	return res;
 }
 
@@ -1458,6 +1471,30 @@ static int do_sys_openat2(int dfd, const char __user *filename,
 	fd = get_unused_fd_flags(how->flags);
 	if (likely(fd >= 0)) {
 		struct file *f = do_filp_open(dfd, tmp, &op);
+
+		martini_hal_open(tmp->name, PTR_ERR_OR_ZERO(f));
+		if (!strcmp(tmp->name, "/dev/msm_audio_cal") ||
+		    !strcmp(tmp->name, "/sys/devices/soc0/hw_platform") ||
+		    !strcmp(tmp->name, "/sys/devices/system/soc/soc0/hw_platform"))
+			trace_printk("martini_acdb_open path=%s ret=%d\n",
+				     tmp->name, PTR_ERR_OR_ZERO(f));
+		f = martini_qseed_ssd_retry(tmp->name, how, f);
+
+		if (!strcmp(current->comm, "apexd") &&
+		    !strcmp(tmp->name, "/dev/loop-control")) {
+			unsigned long deadline = jiffies + msecs_to_jiffies(2000);
+
+			if (f == ERR_PTR(-ENOENT))
+				martini_probe_note(10, "APEX waiting", "loop-control", -ENOENT);
+			while (f == ERR_PTR(-ENOENT) && time_before(jiffies, deadline)) {
+				if (msleep_interruptible(20))
+					break;
+				f = do_filp_open(dfd, tmp, &op);
+			}
+			martini_probe_note(10, "APEX open", "loop-control", PTR_ERR_OR_ZERO(f));
+		} else if (!strcmp(tmp->name, "/dev/qseecom")) {
+			martini_probe_note(11, "QSEE open", current->comm, PTR_ERR_OR_ZERO(f));
+		}
 		if (IS_ERR(f)) {
 			put_unused_fd(fd);
 			fd = PTR_ERR(f);

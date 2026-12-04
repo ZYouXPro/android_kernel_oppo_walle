@@ -836,7 +836,7 @@ static const struct file_operations fops = {
 		DRIVER_MODESET | \
 		0 )
 
-static const struct drm_driver msm_driver = {
+static struct drm_driver msm_driver __ro_after_init = {
 	.driver_features    = DRIVER_FEATURES_GPU | DRIVER_FEATURES_KMS,
 	.open               = msm_open,
 	.postclose          = msm_postclose,
@@ -859,7 +859,7 @@ static const struct drm_driver msm_driver = {
 	.patchlevel         = MSM_VERSION_PATCHLEVEL,
 };
 
-static const struct drm_driver msm_kms_driver = {
+static struct drm_driver msm_kms_driver __ro_after_init = {
 	.driver_features    = DRIVER_FEATURES_KMS,
 	.open               = msm_open,
 	.postclose          = msm_postclose,
@@ -1114,6 +1114,11 @@ static int __init msm_drm_register(void)
 {
 	if (!modeset)
 		return -EINVAL;
+
+	if (of_machine_is_compatible("oneplus,martini")) {
+		msm_driver.name = "msm_drm";
+		msm_kms_driver.name = "msm_drm";
+	}
 
 	DBG("init");
 	msm_mdp_register();

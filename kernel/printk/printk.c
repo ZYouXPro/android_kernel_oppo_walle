@@ -3047,6 +3047,40 @@ out:
 	return true;
 }
 
+ssize_t martini_printk_read(u64 seq, char *buf, size_t size, u64 *next_seq);
+
+ssize_t martini_printk_read(u64 seq, char *buf, size_t size, u64 *next_seq)
+{
+	static DEFINE_SPINLOCK(lock);
+	static struct printk_buffers buffers;
+	struct printk_message pmsg = { .pbufs = &buffers };
+	unsigned long flags;
+	ssize_t len = 0;
+
+	spin_lock_irqsave(&lock, flags);
+	if (!printk_get_next_message(&pmsg, seq, false, false))
+		goto out;
+
+	if (pmsg.dropped) {
+		len = scnprintf(buf, size,
+				"\nMARTINI618_LOG_LOSS seq=%llu..%llu\n",
+				(unsigned long long)seq,
+				(unsigned long long)(pmsg.seq - 1));
+		*next_seq = pmsg.seq;
+	} else if (pmsg.outbuf_len <= size) {
+		memcpy(buf, buffers.outbuf, pmsg.outbuf_len);
+		len = pmsg.outbuf_len;
+		*next_seq = pmsg.seq + 1;
+	} else {
+		len = -EMSGSIZE;
+	}
+
+out:
+	spin_unlock_irqrestore(&lock, flags);
+	return len;
+}
+EXPORT_SYMBOL_GPL(martini_printk_read);
+
 /*
  * Legacy console printing from printk() caller context does not respect
  * raw_spinlock/spinlock nesting. For !PREEMPT_RT the lockdep warning is a

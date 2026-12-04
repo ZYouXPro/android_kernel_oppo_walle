@@ -218,6 +218,7 @@ void drm_atomic_state_default_clear(struct drm_atomic_state *state)
 		state->connectors[i].state = NULL;
 		state->connectors[i].old_state = NULL;
 		state->connectors[i].new_state = NULL;
+		state->connectors[i].sde_retire_fence_ptr = NULL;
 		drm_connector_put(connector);
 	}
 
@@ -234,6 +235,7 @@ void drm_atomic_state_default_clear(struct drm_atomic_state *state)
 		state->crtcs[i].state = NULL;
 		state->crtcs[i].old_state = NULL;
 		state->crtcs[i].new_state = NULL;
+		state->crtcs[i].sde_output_fence_ptr = NULL;
 
 		if (state->crtcs[i].commit) {
 			drm_crtc_commit_put(state->crtcs[i].commit);

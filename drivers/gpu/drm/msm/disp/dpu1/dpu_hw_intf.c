@@ -378,8 +378,26 @@ static int dpu_hw_intf_enable_te(struct dpu_hw_intf *intf,
 	DPU_REG_WRITE(c, INTF_TEAR_SYNC_WRCOUNT,
 			(te->start_pos + te->sync_threshold_start + 1));
 
+	static atomic_t martini_te_alert_budget_32_e3350479 = ATOMIC_INIT(32);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_32_e3350479) >= 0)
+		pr_alert("martini_te: enable intf=%d cfg=%#x height=%d init=%d rdptr=%d start=%d\n",
+			     intf->idx, cfg, te->sync_cfg_height, te->vsync_init_val,
+			     te->rd_ptr_irq, te->start_pos);
+	DPU_REG_READ(c, INTF_TEAR_TEAR_CHECK_EN);
 	DPU_REG_WRITE(c, INTF_TEAR_TEAR_CHECK_EN, 1);
 
+	static atomic_t martini_te_alert_budget_32_3469498b = ATOMIC_INIT(32);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_32_3469498b) >= 0)
+		pr_alert("martini_te: register-readback intf=%d sel=%#x en=%#x sync=%#x height=%#x init=%#x rdptr=%#x status=%#x\n",
+			     intf->idx, DPU_REG_READ(c, INTF_TEAR_MDP_VSYNC_SEL),
+			     DPU_REG_READ(c, INTF_TEAR_TEAR_CHECK_EN),
+			     DPU_REG_READ(c, INTF_TEAR_SYNC_CONFIG_VSYNC),
+			     DPU_REG_READ(c, INTF_TEAR_SYNC_CONFIG_HEIGHT),
+			     DPU_REG_READ(c, INTF_TEAR_VSYNC_INIT_VAL),
+			     DPU_REG_READ(c, INTF_TEAR_RD_PTR_IRQ),
+			     DPU_REG_READ(c, INTF_STATUS));
 	return 0;
 }
 
@@ -439,6 +457,11 @@ static int dpu_hw_intf_connect_external_te(struct dpu_hw_intf *intf,
 		return -EINVAL;
 
 	c = &intf->hw;
+	static atomic_t martini_te_alert_budget_32_f1975afb = ATOMIC_INIT(32);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_32_f1975afb) >= 0)
+		pr_alert("martini_te: connect intf=%d enable=%d cfg=%#x\n",
+			     intf->idx, enable_external_te, DPU_REG_READ(c, INTF_TEAR_SYNC_CONFIG_VSYNC));
 	cfg = DPU_REG_READ(c, INTF_TEAR_SYNC_CONFIG_VSYNC);
 	orig = (bool)(cfg & BIT(20));
 	if (enable_external_te)
@@ -488,6 +511,11 @@ static void dpu_hw_intf_vsync_sel(struct dpu_hw_intf *intf,
 
 	c = &intf->hw;
 
+	static atomic_t martini_te_alert_budget_32_01b469ea = ATOMIC_INIT(32);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_32_01b469ea) >= 0)
+		pr_alert("martini_te: source intf=%d select=%d frame_rate=%u\n",
+			     intf->idx, cfg->vsync_source, cfg->frame_rate);
 	DPU_REG_WRITE(c, INTF_TEAR_MDP_VSYNC_SEL, (cfg->vsync_source & 0xf));
 }
 

@@ -8,6 +8,7 @@
  */
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+#include <linux/of.h>
 #include <linux/debugfs.h>
 #include <linux/kthread.h>
 #include <linux/seq_file.h>
@@ -983,8 +984,9 @@ static int dpu_encoder_resource_control(struct drm_encoder *drm_enc,
 			return 0;
 		}
 
-		queue_delayed_work(priv->kms->wq, &dpu_enc->delayed_off_work,
-				   msecs_to_jiffies(dpu_enc->idle_timeout));
+		if (READ_ONCE(dpu_enc->enabled))
+			queue_delayed_work(priv->kms->wq, &dpu_enc->delayed_off_work,
+					   msecs_to_jiffies(dpu_enc->idle_timeout));
 
 		trace_dpu_enc_rc(DRMID(drm_enc), sw_event,
 				 dpu_enc->idle_pc_supported, dpu_enc->rc_state,
@@ -1463,6 +1465,13 @@ void dpu_encoder_vblank_callback(struct drm_encoder *drm_enc,
 	if (!drm_enc || !phy_enc)
 		return;
 
+	static atomic_t martini_te_vblank_budget = ATOMIC_INIT(32);
+
+	if (atomic_dec_if_positive(&martini_te_vblank_budget) >= 0)
+		pr_alert("martini_te: vblank-callback intf=%d pp=%d\n",
+			     phy_enc->hw_intf ? phy_enc->hw_intf->idx : -1,
+			     phy_enc->hw_pp ? phy_enc->hw_pp->idx : -1);
+
 	DPU_ATRACE_BEGIN("encoder_vblank_callback");
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
 
@@ -1562,6 +1571,34 @@ void dpu_encoder_frame_done_callback(
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
 	unsigned int i;
 
+	static atomic_t martini_te_alert_budget_64_48fa622a = ATOMIC_INIT(16);
+	static atomic_t martini_intf_log_budget = ATOMIC_INIT(16);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_64_48fa622a) >= 0)
+		pr_alert("martini_te: frame-done intf=%d pp=%d event=%#x busy=%#lx pending=%d\n",
+			     ready_phys && ready_phys->hw_intf ? ready_phys->hw_intf->idx : -1,
+			     ready_phys && ready_phys->hw_pp ? ready_phys->hw_pp->idx : -1, event,
+			     dpu_enc->frame_busy_mask[0],
+			     ready_phys ? atomic_read(&ready_phys->pending_kickoff_cnt) : -1);
+	if (ready_phys && ready_phys->hw_intf &&
+	    atomic_dec_if_positive(&martini_intf_log_budget) >= 0) {
+		u32 mux = DPU_REG_READ(&ready_phys->hw_intf->hw, 0x25c);
+		u32 status = DPU_REG_READ(&ready_phys->hw_intf->hw, 0x26c);
+		u32 frame = DPU_REG_READ(&ready_phys->hw_intf->hw, 0xac);
+		u32 line = DPU_REG_READ(&ready_phys->hw_intf->hw, 0xb0);
+		u32 te = DPU_REG_READ(&ready_phys->hw_intf->hw, 0x284);
+		u32 sync = DPU_REG_READ(&ready_phys->hw_intf->hw, 0x288);
+		u32 init = DPU_REG_READ(&ready_phys->hw_intf->hw, 0x294);
+		u32 count = DPU_REG_READ(&ready_phys->hw_intf->hw, 0x298);
+		u32 rdptr = DPU_REG_READ(&ready_phys->hw_intf->hw, 0x2a4);
+		u32 autorefresh = DPU_REG_READ(&ready_phys->hw_intf->hw, 0x2b4);
+
+		pr_alert("martini_intf: event=%#x intf=%d pp=%d mux=%#x status=%#x frame=%#x line=%#x te=%#x sync=%#x init=%#x count=%#x rdptr=%#x autorefresh=%#x\n",
+			     event, ready_phys->hw_intf->idx,
+			     ready_phys->hw_pp ? ready_phys->hw_pp->idx : -1,
+			     mux, status, frame, line, te, sync, init, count, rdptr,
+			     autorefresh);
+	}
 	if (event & (DPU_ENCODER_FRAME_EVENT_DONE
 			| DPU_ENCODER_FRAME_EVENT_ERROR
 			| DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
@@ -1608,11 +1645,23 @@ static void dpu_encoder_off_work(struct work_struct *work)
 	struct dpu_encoder_virt *dpu_enc = container_of(work,
 			struct dpu_encoder_virt, delayed_off_work.work);
 
+	mutex_lock(&dpu_enc->enc_lock);
+	if (of_machine_is_compatible("oneplus,martini"))
+		pr_alert("martini_idle: work entered enabled=%d busy=%#lx rc=%d\n",
+			 dpu_enc->enabled, dpu_enc->frame_busy_mask[0], dpu_enc->rc_state);
+
+	/* DRM can detach the CRTC before a queued idle timeout expires. */
+	if (!dpu_enc->enabled || !dpu_enc->base.crtc) {
+		mutex_unlock(&dpu_enc->enc_lock);
+		return;
+	}
+
 	dpu_encoder_resource_control(&dpu_enc->base,
 						DPU_ENC_RC_EVENT_ENTER_IDLE);
 
 	dpu_encoder_frame_done_callback(&dpu_enc->base, NULL,
-				DPU_ENCODER_FRAME_EVENT_IDLE);
+					DPU_ENCODER_FRAME_EVENT_IDLE);
+	mutex_unlock(&dpu_enc->enc_lock);
 }
 
 /**
@@ -2048,6 +2097,29 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 	enc_ip_w = intf_ip_w / num_dsc;
 	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
 
+	/* The stock SM8350 hard DSC encoder needs four initial lines with
+	 * two 540-pixel slices merged into the AMS662ZS01 command stream.
+	 */
+	if (num_dsc == 2 && intf_ip_w == 1080 && enc_ip_w == 540 &&
+	    dsc->slice_count == 2 && dsc->slice_width == 540 &&
+	    dsc->slice_height == 30 && dsc->pic_height == 2400 &&
+	    dsc->bits_per_component == 8 && dsc->bits_per_pixel == (8 << 4) &&
+	    enc_master->intf_mode == INTF_MODE_CMD &&
+	    dpu_encoder_use_dsc_merge(enc_master->parent) &&
+	    of_machine_is_compatible("oneplus,martini")) {
+		static atomic_t trace_budget = ATOMIC_INIT(12);
+
+		/* The vendor hard DSC latency is 1717 pixels for this mode. */
+		if (dsc->dsc_version_minor == 1 && dsc->initial_xmit_delay == 512 &&
+		    dsc->slice_chunk_size == 540 && dsc->convert_rgb &&
+		    !dsc->native_422 && !dsc->native_420) {
+			if (atomic_dec_if_positive(&trace_budget) >= 0)
+				pr_alert("martini_dsc_initial_lines calculated=%u applied=4\n",
+					 initial_lines);
+			initial_lines = 4;
+		}
+	}
+
 	for (i = 0; i < num_dsc; i++)
 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
 					 dsc, dsc_common_mode, initial_lines);
@@ -2149,12 +2221,22 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 {
 	struct dpu_encoder_virt *dpu_enc;
 	struct dpu_encoder_phys *phys;
+	struct msm_dsi *dsi = NULL;
+	struct msm_display_info *disp_info;
+	bool dsi_locked;
 	unsigned int i;
 
 	DPU_ATRACE_BEGIN("encoder_kickoff");
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
 
 	trace_dpu_enc_kickoff(DRMID(drm_enc));
+	disp_info = &dpu_enc->disp_info;
+	if (disp_info->intf_type == INTF_DSI && disp_info->is_cmd_mode) {
+		struct msm_drm_private *priv = drm_enc->dev->dev_private;
+
+		dsi = priv->kms->dsi[disp_info->h_tile_instance[0]];
+	}
+	dsi_locked = msm_dsi_martini_lock_kickoff(dsi);
 
 	/* All phys encs are ready to go, trigger the kickoff */
 	_dpu_encoder_kickoff_phys(dpu_enc);
@@ -2166,6 +2248,8 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 			phys->ops.handle_post_kickoff(phys);
 	}
 
+	if (dsi_locked)
+		msm_dsi_martini_unlock_kickoff(dsi);
 	DPU_ATRACE_END("encoder_kickoff");
 }
 
@@ -2786,6 +2870,10 @@ struct drm_encoder *dpu_encoder_init(struct drm_device *dev,
 	INIT_DELAYED_WORK(&dpu_enc->delayed_off_work,
 			dpu_encoder_off_work);
 	dpu_enc->idle_timeout = IDLE_TIMEOUT;
+	if (of_machine_is_compatible("oneplus,martini")) {
+		dpu_enc->idle_pc_supported = false;
+		pr_alert("martini_idle: command-mode idle power control disabled\n");
+	}
 
 	memcpy(&dpu_enc->disp_info, disp_info, sizeof(*disp_info));
 

@@ -1001,11 +1001,23 @@ static void dwc3_core_exit(struct dwc3 *dwc)
 	reset_control_assert(dwc->reset);
 }
 
+void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
+
+static void martini_usb_note(struct device *dev, const char *step, int result)
+{
+	if (!strncmp(dev_name(dev), "a600000.", sizeof("a600000.") - 1))
+		martini_probe_note(9, step, dev_name(dev), result);
+}
+
 static bool dwc3_core_is_valid(struct dwc3 *dwc)
 {
 	u32 reg;
 
+	martini_usb_note(dwc->dev, "DWC3 ID read", 0);
 	reg = dwc3_readl(dwc, DWC3_GSNPSID);
+	martini_usb_note(dwc->dev, "DWC3 ID", reg);
+	if (!strncmp(dev_name(dwc->dev), "a600000.", 8))
+		dev_info(dwc->dev, "MARTINI618 GSNPSID=%08x\n", reg);
 	dwc->ip = DWC3_GSNPS_ID(reg);
 	if (dwc->ip == DWC4_IP)
 		dwc->ip = DWC32_IP;
@@ -2231,7 +2243,9 @@ int dwc3_core_probe(const struct dwc3_probe_data *data)
 		of_node_put(parent);
 	}
 
+	martini_usb_note(dev, "DWC3 map globals", 0);
 	regs = devm_ioremap_resource(dev, &dwc_res);
+	martini_usb_note(dev, "DWC3 map result", PTR_ERR_OR_ZERO(regs));
 	if (IS_ERR(regs))
 		return PTR_ERR(regs);
 
@@ -2334,6 +2348,7 @@ int dwc3_core_probe(const struct dwc3_probe_data *data)
 	dwc3_debugfs_init(dwc);
 
 	ret = dwc3_core_init_mode(dwc);
+	martini_usb_note(dev, "DWC3 mode/UDC result", ret);
 	if (ret)
 		goto err_exit_debugfs;
 

@@ -143,6 +143,9 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 
 	data |= bpp << 10;
 
+	if (of_machine_is_compatible("oneplus,martini"))
+		dsc->block_pred_enable = true;
+
 	if (dsc->block_pred_enable)
 		data |= BIT(20);
 
@@ -236,6 +239,28 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 		data |= BIT(17);
 
 	DPU_REG_WRITE(hw, sblk->ctl.base + DSC_CFG, data);
+
+	if (of_machine_is_compatible("oneplus,martini")) {
+		static atomic_t martini_dsc_log_budget = ATOMIC_INIT(16);
+		const struct dpu_dsc_sub_blks *blocks = hw_dsc->caps->sblk;
+
+		if (atomic_dec_if_positive(&martini_dsc_log_budget) < 0)
+			return;
+		pr_info("martini_dsc: block=%d mode=%#x pic=%ux%u slice=%ux%u count=%u chunk=%u bpc=%u bpp=%#x lines=%u active=%u\n",
+			 hw_dsc->idx, mode, dsc->pic_width, dsc->pic_height,
+			 dsc->slice_width, dsc->slice_height, dsc->slice_count,
+			 dsc->slice_chunk_size, dsc->bits_per_component,
+			 dsc->bits_per_pixel, initial_lines, num_active_slice_per_enc);
+		pr_info("martini_dsc_regs: block=%d cmn=%#x df=%#x main=%#x picture=%#x slice=%#x misc=%#x ctl=%#x\n",
+			 hw_dsc->idx,
+			 DPU_REG_READ(hw, DSC_CMN_MAIN_CNF),
+			 DPU_REG_READ(hw, blocks->enc.base + ENC_DF_CTRL),
+			 DPU_REG_READ(hw, blocks->enc.base + DSC_MAIN_CONF),
+			 DPU_REG_READ(hw, blocks->enc.base + DSC_PICTURE_SIZE),
+			 DPU_REG_READ(hw, blocks->enc.base + DSC_SLICE_SIZE),
+			 DPU_REG_READ(hw, blocks->enc.base + DSC_MISC_SIZE),
+			 DPU_REG_READ(hw, blocks->ctl.base + DSC_CFG));
+	}
 }
 
 static void dpu_hw_dsc_config_thresh_1_2(struct dpu_hw_dsc *hw_dsc,

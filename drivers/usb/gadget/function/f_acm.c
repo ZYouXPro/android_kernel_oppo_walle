@@ -385,6 +385,10 @@ static int acm_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
 		 * that bit, we should return to that no-flow state.
 		 */
 		acm->port_handshake_bits = w_value;
+		gserial_console_dtr(&acm->port,
+				  w_value & USB_CDC_CTRL_DTR);
+		if (w_value & USB_CDC_CTRL_DTR)
+			pr_notice_once("MARTINI618 USB CDC host DTR\n");
 		break;
 
 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)

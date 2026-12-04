@@ -20,6 +20,7 @@ struct parsed_partitions {
 	int next;
 	int limit;
 	bool access_beyond_eod;
+	bool martini_gpt;
 	char *pp_buf;
 };
 

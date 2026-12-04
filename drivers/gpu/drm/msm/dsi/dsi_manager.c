@@ -3,10 +3,16 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
-#include "drm/drm_bridge_connector.h"
+#include <linux/of.h>
+
+#include <drm/drm_bridge_connector.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_property.h>
 
 #include "msm_kms.h"
 #include "dsi.h"
+
+int ams662zs01_set_refresh_120(struct device_node *node, bool enabled);
 
 #define DSI_CLOCK_MASTER	DSI_0
 #define DSI_CLOCK_SLAVE		DSI_1
@@ -397,6 +403,19 @@ static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
 		return;
 
+	if (id == DSI_0 && of_machine_is_compatible("oneplus,martini")) {
+		struct device_node *panel_node;
+		int ret;
+
+		panel_node = of_graph_get_remote_node(msm_dsi->pdev->dev.of_node, 1, 0);
+		if (panel_node) {
+			ret = ams662zs01_set_refresh_120(panel_node,
+					      drm_mode_vrefresh(adjusted_mode) == 120);
+			of_node_put(panel_node);
+			if (ret)
+				DRM_ERROR("panel refresh command failed: %d\n", ret);
+		}
+	}
 	msm_dsi_host_set_display_mode(host, adjusted_mode);
 	if (is_bonded_dsi && other_dsi)
 		msm_dsi_host_set_display_mode(other_dsi->host, adjusted_mode);
@@ -452,6 +471,9 @@ static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
 	.mode_valid = dsi_mgr_bridge_mode_valid,
 };
 
+#include "martini-dsi-first-frame.inc"
+#include "martini-dsi-connector-caps.inc"
+
 /* initialize bridge */
 int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 				   struct drm_encoder *encoder)
@@ -489,7 +511,7 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 	if (ret < 0)
 		return ret;
 
-	return 0;
+	return martini_dsi_add_connector_caps(msm_dsi, connector);
 }
 
 int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)

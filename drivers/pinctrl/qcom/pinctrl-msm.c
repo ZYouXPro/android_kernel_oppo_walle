@@ -1384,6 +1384,14 @@ static const struct irq_chip msm_gpio_irq_chip = {
 				   IRQCHIP_IMMUTABLE),
 };
 
+void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
+
+static void tlmm_note(struct msm_pinctrl *pctrl, const char *step, int value)
+{
+	if (of_device_is_compatible(pctrl->dev->of_node, "qcom,sm8350-tlmm"))
+		martini_probe_note(6, "TLMM", step, value);
+}
+
 static int msm_gpio_init(struct msm_pinctrl *pctrl)
 {
 	struct gpio_chip *chip;
@@ -1405,6 +1413,7 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 	if (msm_gpio_needs_valid_mask(pctrl))
 		chip->init_valid_mask = msm_gpio_init_valid_mask;
 
+	tlmm_note(pctrl, "PDC lookup", 0);
 	np = of_parse_phandle(pctrl->dev->of_node, "wakeup-parent", 0);
 	if (np) {
 		chip->irq.parent_domain = irq_find_matching_host(np,
@@ -1438,7 +1447,9 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 	girq->parents[0] = pctrl->irq;
 	girq->init_valid_mask = msm_gpio_irq_init_valid_mask;
 
+	tlmm_note(pctrl, "gpiochip add", 0);
 	ret = devm_gpiochip_add_data(pctrl->dev, &pctrl->chip, pctrl);
+	tlmm_note(pctrl, "gpiochip result", ret);
 	if (ret) {
 		dev_err(pctrl->dev, "Failed register gpiochip\n");
 		return ret;
@@ -1540,6 +1551,7 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 
 	pctrl->dev = &pdev->dev;
 	pctrl->soc = soc_data;
+	tlmm_note(pctrl, "PROBE", 0);
 	pctrl->chip = msm_gpio_template;
 	pctrl->intr_target_use_scm = of_device_is_compatible(
 					pctrl->dev->of_node,
@@ -1565,7 +1577,9 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 
 	msm_pinctrl_setup_pm_reset(pctrl);
 
+	tlmm_note(pctrl, "IRQ lookup", 0);
 	pctrl->irq = platform_get_irq(pdev, 0);
+	tlmm_note(pctrl, "IRQ result", pctrl->irq);
 	if (pctrl->irq < 0)
 		return pctrl->irq;
 
@@ -1577,7 +1591,9 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 	pctrl->desc.pins = pctrl->soc->pins;
 	pctrl->desc.npins = pctrl->soc->npins;
 
+	tlmm_note(pctrl, "pinctrl register", 0);
 	pctrl->pctrl = devm_pinctrl_register(&pdev->dev, &pctrl->desc, pctrl);
+	tlmm_note(pctrl, "pinctrl result", PTR_ERR_OR_ZERO(pctrl->pctrl));
 	if (IS_ERR(pctrl->pctrl)) {
 		dev_err(&pdev->dev, "Couldn't register pinctrl driver\n");
 		return PTR_ERR(pctrl->pctrl);
@@ -1591,7 +1607,9 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 			return ret;
 	}
 
+	tlmm_note(pctrl, "GPIO init", 0);
 	ret = msm_gpio_init(pctrl);
+	tlmm_note(pctrl, "GPIO result", ret);
 	if (ret)
 		return ret;
 

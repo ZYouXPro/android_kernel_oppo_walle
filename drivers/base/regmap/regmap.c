@@ -3322,6 +3322,90 @@ int regmap_update_bits_base(struct regmap *map, unsigned int reg,
 }
 EXPORT_SYMBOL_GPL(regmap_update_bits_base);
 
+static int _regmap_write_bits_hw(struct regmap *map, unsigned int reg,
+				 unsigned int mask, unsigned int val,
+				 bool readback)
+{
+	unsigned int actual;
+	bool bypass, async;
+	int ret;
+
+	if (!IS_ALIGNED(reg, map->reg_stride))
+		return -EINVAL;
+
+	map->lock(map->lock_arg);
+	if (map->cache_only) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	if (!regmap_readable(map, reg) || !regmap_writeable(map, reg)) {
+		ret = -EIO;
+		goto unlock;
+	}
+
+	bypass = map->cache_bypass;
+	async = map->async;
+	map->async = false;
+	ret = _regmap_update_bits(map, reg, mask, val, NULL, true);
+	if (!ret && readback) {
+		map->cache_bypass = true;
+		ret = _regmap_read(map, reg, &actual);
+		if (!ret && (actual & mask) != (val & mask))
+			ret = -EIO;
+	}
+	map->cache_bypass = bypass;
+	map->async = async;
+unlock:
+	map->unlock(map->lock_arg);
+	return ret;
+}
+
+/**
+ * regmap_write_bits_hw() - Force a synchronous update on the device
+ * @map: Register map to update
+ * @reg: Readable and writable register to update
+ * @mask: Bitmask to change
+ * @val: New value for bitmask
+ *
+ * Unlike regmap_write_bits(), reject cache-only mode before changing the
+ * cache. Preserve normal RMW/cache semantics, but require the bus operation
+ * to complete. A custom reg_update_bits callback retains its normal contract,
+ * including responsibility for paging and completing the hardware update.
+ * This does not acquire a runtime PM reference or verify the written value.
+ *
+ * Return: Zero on success, -EBUSY in cache-only mode, or a negative error.
+ * An error does not prove that the device has not accepted the write.
+ */
+int regmap_write_bits_hw(struct regmap *map, unsigned int reg,
+			 unsigned int mask, unsigned int val)
+{
+	return _regmap_write_bits_hw(map, reg, mask, val, false);
+}
+EXPORT_SYMBOL_GPL(regmap_write_bits_hw);
+
+/**
+ * regmap_write_bits_readback() - Update bits and verify the device value
+ * @map: Register map to update
+ * @reg: Readable and writable register to update
+ * @mask: Bitmask to change and verify
+ * @val: New value for bitmask
+ *
+ * Perform regmap_write_bits_hw() and a cache-bypassed read under the same map
+ * lock. Only use this for fields with stable readback semantics, never W1C,
+ * self-clearing, or read-sensitive fields. Preserve the caller's cache-bypass
+ * and async settings. A failed read or mismatch leaves the normal write-side
+ * cache update intact; retrying must still force a device write.
+ *
+ * Return: Zero if the device value matches, -EIO for a mismatch, -EBUSY in
+ * cache-only mode, or a negative transport/access error.
+ */
+int regmap_write_bits_readback(struct regmap *map, unsigned int reg,
+			       unsigned int mask, unsigned int val)
+{
+	return _regmap_write_bits_hw(map, reg, mask, val, true);
+}
+EXPORT_SYMBOL_GPL(regmap_write_bits_readback);
+
 /**
  * regmap_test_bits() - Check if all specified bits are set in a register.
  *

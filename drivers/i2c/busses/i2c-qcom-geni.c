@@ -84,6 +84,7 @@ struct geni_i2c_dev {
 	int err;
 	struct i2c_adapter adap;
 	struct completion done;
+	atomic_t gpi_pending;
 	struct i2c_msg *cur;
 	int cur_wr;
 	int cur_rd;
@@ -503,12 +504,14 @@ static void i2c_gpi_cb_result(void *cb, const struct dmaengine_result *result)
 
 	if (result->result != DMA_TRANS_NOERROR) {
 		dev_err(gi2c->se.dev, "DMA txn failed:%d\n", result->result);
-		gi2c->err = -EIO;
+		WRITE_ONCE(gi2c->err, -EIO);
 	} else if (result->residue) {
 		dev_dbg(gi2c->se.dev, "DMA xfer has pending: %d\n", result->residue);
 	}
 
-	complete(&gi2c->done);
+	/* RX data is owned by DMA until both channels have completed. */
+	if (atomic_dec_and_test(&gi2c->gpi_pending))
+		complete(&gi2c->done);
 }
 
 static void geni_i2c_gpi_unmap(struct geni_i2c_dev *gi2c, struct i2c_msg *msg,
@@ -628,8 +631,13 @@ static int geni_i2c_gpi_xfer(struct geni_i2c_dev *gi2c, struct i2c_msg msgs[], i
 			peripheral.stretch = 1;
 
 		peripheral.addr = msgs[i].addr;
+		/* The TX channel issues a linked READ command without a data TRE. */
+		peripheral.multi_msg = !!(msgs[i].flags & I2C_M_RD);
+		tx_buf = NULL;
+		rx_buf = NULL;
+		atomic_set(&gi2c->gpi_pending, msgs[i].flags & I2C_M_RD ? 2 : 1);
 
-		ret =  geni_i2c_gpi(gi2c, &msgs[i], &config,
+		ret = geni_i2c_gpi(gi2c, &msgs[i], &config,
 				    &tx_addr, &tx_buf, I2C_WRITE, gi2c->tx_c);
 		if (ret)
 			goto err;
@@ -895,7 +903,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 		if (ret)
 			goto err_resources;
 
-		dev_dbg(dev, "Using GPI DMA mode for I2C\n");
+		trace_printk("martini_geni_bus device=%s mode=gpi\n", dev_name(dev));
 	} else {
 		gi2c->gpi_mode = false;
 		tx_depth = geni_se_get_tx_fifo_depth(&gi2c->se);
@@ -915,7 +923,8 @@ static int geni_i2c_probe(struct platform_device *pdev)
 		geni_se_config_packing(&gi2c->se, BITS_PER_BYTE,
 				       PACKING_BYTES_PW, true, true, true);
 
-		dev_dbg(dev, "i2c fifo/se-dma mode. fifo depth:%d\n", tx_depth);
+		trace_printk("martini_geni_bus device=%s mode=fifo depth=%u\n",
+			     dev_name(dev), tx_depth);
 	}
 
 	clk_disable_unprepare(gi2c->core_clk);

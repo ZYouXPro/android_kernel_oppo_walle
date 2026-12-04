@@ -5,6 +5,7 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 #include <linux/delay.h>
+#include <linux/of.h>
 #include <linux/string_choices.h>
 #include "dpu_encoder_phys.h"
 #include "dpu_hw_interrupts.h"
@@ -99,6 +100,7 @@ static void dpu_encoder_phys_cmd_pp_tx_done_irq(void *arg)
 	dpu_encoder_frame_done_callback(phys_enc->parent, phys_enc, event);
 
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	/* Martini uses the standard PP completion tracepoint. */
 	new_cnt = atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0);
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 
@@ -160,6 +162,13 @@ static void dpu_encoder_phys_cmd_atomic_mode_set(
 	else
 		phys_enc->irq[INTR_IDX_RDPTR] = phys_enc->hw_pp->caps->intr_rdptr;
 
+	static atomic_t martini_te_alert_budget_32_8af20dc9 = ATOMIC_INIT(32);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_32_8af20dc9) >= 0)
+		pr_alert("martini_te: intf=%d mdss=%u.%u has_intf_te=%d rdptr_irq=%d pp=%d\n",
+			     phys_enc->hw_intf->idx, phys_enc->dpu_kms->catalog->mdss_ver->core_major_ver,
+			     phys_enc->dpu_kms->catalog->mdss_ver->core_minor_ver, phys_enc->has_intf_te,
+			     phys_enc->irq[INTR_IDX_RDPTR], phys_enc->hw_pp->idx);
 	phys_enc->irq[INTR_IDX_UNDERRUN] = phys_enc->hw_intf->cap->intr_underrun;
 }
 
@@ -273,12 +282,22 @@ static int dpu_encoder_phys_cmd_control_vblank_irq(
 					phys_enc->irq[INTR_IDX_RDPTR],
 					dpu_encoder_phys_cmd_te_rd_ptr_irq,
 					phys_enc);
+	static atomic_t martini_te_alert_budget_32_8d5893e5 = ATOMIC_INIT(32);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_32_8d5893e5) >= 0)
+		pr_alert("martini_te: vblank-enable ret=%d refcount=%d irq=%d\n",
+			     ret, phys_enc->vblank_refcount + 1, phys_enc->irq[INTR_IDX_RDPTR]);
 		if (!ret)
 			phys_enc->vblank_refcount++;
 	} else if (!enable) {
 		if (phys_enc->vblank_refcount == 1)
 			ret = dpu_core_irq_unregister_callback(phys_enc->dpu_kms,
 					phys_enc->irq[INTR_IDX_RDPTR]);
+	static atomic_t martini_te_alert_budget_32_3b174b23 = ATOMIC_INIT(32);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_32_3b174b23) >= 0)
+		pr_alert("martini_te: vblank-disable ret=%d refcount=%d irq=%d\n",
+			     ret, phys_enc->vblank_refcount - 1, phys_enc->irq[INTR_IDX_RDPTR]);
 		if (!ret)
 			phys_enc->vblank_refcount--;
 	}
@@ -408,6 +427,12 @@ static void dpu_encoder_phys_cmd_tearcheck_config(
 		tc_cfg.sync_cfg_height, tc_cfg.sync_threshold_start,
 		tc_cfg.sync_threshold_continue);
 
+	static atomic_t martini_te_alert_budget_32_8f221e82 = ATOMIC_INIT(32);
+
+	if (atomic_dec_if_positive(&martini_te_alert_budget_32_8f221e82) >= 0)
+		pr_alert("martini_te: tearcheck intf=%d pp=%d vsync_hz=%lu vtotal=%u refresh=%d\n",
+			     phys_enc->hw_intf->idx, phys_enc->hw_pp->idx, vsync_hz,
+			     mode->vtotal, drm_mode_vrefresh(mode));
 	if (phys_enc->has_intf_te)
 		phys_enc->hw_intf->ops.enable_tearcheck(phys_enc->hw_intf, &tc_cfg);
 	else
