@@ -42,3 +42,4 @@ obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
 obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
 
 obj-$(CONFIG_SCSI_UFS_QCOM) += martini-hwkm-v1.o
+obj-$(CONFIG_QCOM_QFPROM_SYS) += qfprom-sys.o

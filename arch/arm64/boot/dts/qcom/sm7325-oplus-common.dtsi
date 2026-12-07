@@ -689,7 +689,32 @@
 };
 
 &qfprom {
+	/* Read-only corrected QFPROM; keep 0x786000 free for feat_conf fuses */
+	reg = <0 0x00784000 0 0xa20>;
 	status = "okay";
+};
+
+&soc {
+	qfprom_feat: efuse@786000 {
+		compatible = "qcom,qfprom";
+		reg = <0 0x00786000 0 0x100>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		feat_conf_m7: feat-conf-m7@20 {
+			reg = <0x20 0x4>;
+		};
+
+		feat_conf_m9: feat-conf-m9@28 {
+			reg = <0x28 0x4>;
+		};
+	};
+
+	qfprom_sys: qfprom@0 {
+		compatible = "qcom,qfprom-sys";
+		nvmem-cells = <&feat_conf_m7>, <&feat_conf_m9>;
+		nvmem-cell-names = "feat_conf_m7", "feat_conf_m9";
+	};
 };
 
 &qupv3_id_0 {
