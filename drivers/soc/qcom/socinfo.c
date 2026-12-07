@@ -899,7 +899,7 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
-	if (of_machine_is_compatible("oneplus,martini"))
+	if (of_machine_is_compatible("oneplus,martini") || of_machine_is_compatible("qcom,sm7325"))
 		qs->attr.custom_attr_group = &martini_socinfo_group;
 
 	qs->soc_dev = soc_device_register(&qs->attr);

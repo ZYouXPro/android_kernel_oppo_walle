@@ -9652,7 +9652,7 @@ static int qseecom_probe(struct platform_device *pdev)
 {
 	int rc;
 
-	if (!of_machine_is_compatible("oneplus,martini"))
+	if (!of_machine_is_compatible("oneplus,martini") && !of_machine_is_compatible("qcom,sm7325"))
 		return -ENODEV;
 	if (!qcom_scm_is_available())
 		return -EPROBE_DEFER;

@@ -537,6 +537,9 @@ void __exit pstore_exit_fs(void)
 
 static int __init martini_pstore_dump_last_boot(void)
 {
+#ifndef CONFIG_MARTINI_EARLY_RAM_CHECKPOINT
+	return 0;
+#else
 	struct pstore_record record;
 	void __iomem *checkpoint = ioremap(0xe9cb7000, 16);
 	u64 first, fdt;
@@ -622,6 +625,7 @@ static int __init martini_pstore_dump_last_boot(void)
 	pr_info("MARTINI_PSTORE: dump complete records=%u\n",
 		record_count - 1);
 	return 0;
+#endif
 }
 late_initcall_sync(martini_pstore_dump_last_boot);
 

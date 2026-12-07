@@ -13,7 +13,9 @@
 #include <linux/memblock.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/delay.h>
 #include <linux/printk.h>
+#include <linux/reboot.h>
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
 #include <linux/timekeeping.h>
@@ -514,11 +516,26 @@ static void martini_fb_panic(struct kmsg_dumper *dumper,
 {
 	WRITE_ONCE(panicked, true);
 	snapshot("PANIC");
+	mdelay(15000);
 }
 
 static struct kmsg_dumper panic_dumper = {
 	.dump = martini_fb_panic,
-	.max_reason = KMSG_DUMP_PANIC,
+	.max_reason = KMSG_DUMP_EMERG,
+};
+
+static int martini_fb_reboot(struct notifier_block *nb,
+			     unsigned long action, void *data)
+{
+	WRITE_ONCE(panicked, true);
+	snapshot("REBOOT-HOLD15S");
+	mdelay(15000);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block reboot_nb = {
+	.notifier_call = martini_fb_reboot,
+	.priority = 255,
 };
 
 static const struct reserved_mem *__init find_splash(void)
@@ -617,6 +634,7 @@ static int __init martini_fb_probe_init(void)
 	ret = kmsg_dump_register(&panic_dumper);
 	if (ret)
 		pr_warn("panic snapshot unavailable (%d)\n", ret);
+	register_reboot_notifier(&reboot_nb);
 	trace_on_screen = of_property_present(of_root, "oneplus,martini-ram-probe") &&
 			  (of_machine_is_compatible("oneplus,martini") || is_sm7325);
 	WRITE_ONCE(trace_hal, trace_on_screen &&
@@ -673,7 +691,7 @@ static int __init martini_cma_probe_init(void)
 	unsigned int mask = 0;
 	char name[40];
 
-	if (!of_machine_is_compatible("oneplus,martini") ||
+	if ((!of_machine_is_compatible("oneplus,martini") && !of_machine_is_compatible("qcom,sm7325")) ||
 	    !of_property_present(of_root, "oneplus,martini-qsee-cma-probe"))
 		return 0;
 
