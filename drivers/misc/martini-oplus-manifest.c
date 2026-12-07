@@ -52,9 +52,12 @@ static int __init martini_oplus_manifest_init(void)
 	u32 project;
 	int mode;
 
-	if (!of_machine_is_compatible("oneplus,martini") ||
-	    of_property_read_u32(of_root, "oplus,dtsi_no", &project) ||
-	    project != 20820)
+	if (of_property_read_u32(of_root, "oplus,dtsi_no", &project))
+		return 0;
+	if (!((of_machine_is_compatible("oneplus,martini") && project == 20820) ||
+	      (of_machine_is_compatible("qcom,sm7325") &&
+	       (project == 21075 || project == 22831 || project == 21643 ||
+	        project == 22813 || project == 22867))))
 		return 0;
 
 	mode = martini_sim_mode();

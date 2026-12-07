@@ -12,7 +12,14 @@
 #include "msm_kms.h"
 #include "dsi.h"
 
+#if IS_ENABLED(CONFIG_DRM_PANEL_SAMSUNG_AMS662ZS01)
 int ams662zs01_set_refresh_120(struct device_node *node, bool enabled);
+#else
+static inline int ams662zs01_set_refresh_120(struct device_node *node, bool enabled)
+{
+	return 0;
+}
+#endif
 
 #define DSI_CLOCK_MASTER	DSI_0
 #define DSI_CLOCK_SLAVE		DSI_1

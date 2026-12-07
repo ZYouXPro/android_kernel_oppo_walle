@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Common device tree for OPPO K9s (walle, 21075/22831) and realme Q3s (ice, 21643)
+ */
+
+#include "sm7325-oplus-common.dtsi"
+
+/ {
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-0 = <&kypd_vol_key>;
+		pinctrl-names = "default";
+
+		key-volume-down {
+			label = "Volume down";
+			gpios = <&pm7325_gpios 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+		};
+	};
+};
+
+&sdhc_2 {
+	cd-gpios = <&tlmm 91 GPIO_ACTIVE_LOW>;
+	pinctrl-0 = <&sdc2_clk>, <&sdc2_cmd>, <&sdc2_data>, <&sdc2_cd_default>;
+	pinctrl-1 = <&sdc2_clk_sleep>, <&sdc2_cmd_sleep>, <&sdc2_data_sleep>, <&sdc2_cd_default>;
+	pinctrl-names = "default", "sleep";
+	vmmc-supply = <&vreg_l9c_2p96>;
+	vqmmc-supply = <&vreg_l6c_2p96>;
+	no-sdio;
+	no-mmc;
+	status = "okay";
+};
+
+/*
+ * Stage 1 bring-up: keep mdss disabled so ABL continuous splash stays active
+ * and martini-fbprintk renders live 6.18 dmesg directly on the LCD screen.
+ * Flip mdss / mdss_dsi / mdss_dsi_phy to "okay" once Stage 1 boot + ADB pass.
+ */
+&mdss {
+	status = "disabled";
+};
+
+&mdss_dsi {
+	vdda-supply = <&vdd_a_dsi_0_1p2>;
+	status = "disabled";
+
+	panel: panel@0 {
+		compatible = "ilitek,ili7807s-oplus21075";
+		reg = <0>;
+		reset-gpios = <&tlmm 44 GPIO_ACTIVE_LOW>;
+		vddio-supply = <&vreg_l12c_1p8>;
+		pinctrl-0 = <&lcd_reset_n>, <&mdp_vsync_p>;
+		pinctrl-names = "default";
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in>;
+};
+
+&mdss_dsi_phy {
+	vdds-supply = <&vdd_a_dsi_0_0p9>;
+	status = "disabled";
+};

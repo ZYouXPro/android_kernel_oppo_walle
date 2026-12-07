@@ -2560,3 +2560,20 @@ source "drivers/acpi/Kconfig"
 source "arch/arm64/kvm/Kconfig"
 
 source "kernel/livepatch/Kconfig"
+
+config MARTINI_EARLY_RAM_CHECKPOINT
+	bool "Enable OnePlus 9RT (Martini) hardcoded early RAM checkpoints"
+	default n
+	help
+	  Writes early bring-up markers to Martini-specific physical RAM
+	  addresses (0xe9cb7000 / 0xe9cb4008). Must remain disabled on
+	  SM7325 and other non-Martini devices.
+
+config OPLUS_SM7325_FDT_HANDOFF
+	bool "Enable OPLUS SM7325 (K9s/Q3s/K11) embedded FDT handoff"
+	depends on ARCH_QCOM
+	default n
+	help
+	  Uses an embedded mainline SM7325 DTB (sm7325-stage-dtb.inc) and
+	  copies memory, chosen, AVB, reserved-memory, reboot-mode, and HWKM
+	  properties from stock OPLUS ABL FDT at early boot.

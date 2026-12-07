@@ -85,6 +85,7 @@
 
 /* MARTINI_EARLY_RAM_CHECKPOINT_V1 */
 SYM_CODE_START(primary_entry)
+#ifdef CONFIG_MARTINI_EARLY_RAM_CHECKPOINT
 	movz	x9, #0x7000
 	movk	x9, #0xe9cb, lsl #16
 	movz	x10, #0x4d53, lsl #0
@@ -92,6 +93,7 @@ SYM_CODE_START(primary_entry)
 	str	x10, [x9]
 	str	xzr, [x9, #8]
 	dmb	sy
+#endif
 	bl	record_mmu_state
 	bl	preserve_boot_args
 

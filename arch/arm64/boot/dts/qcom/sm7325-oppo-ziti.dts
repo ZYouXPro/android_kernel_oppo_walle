@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OPPO K11 (PJC110, ziti, 22813) / OnePlus Nord CE 3 (CPH2569, 22867)
+ */
+
+/dts-v1/;
+
+#include "sm7325-oplus-common.dtsi"
+
+/ {
+	model = "OPPO K11 (ziti, 22813, SM7325-AF)";
+	compatible = "oppo,ziti", "qcom,sm7325";
+	qcom,board-id = <34 0>;
+	oplus,dtsi_no = <22813>;
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-0 = <&kypd_vol_key>;
+		pinctrl-names = "default";
+
+		key-volume-up {
+			label = "Volume up";
+			gpios = <&pm7325_gpios 6 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+		};
+	};
+};
+
+&pon_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+&sdhc_2 {
+	cd-gpios = <&tlmm 91 GPIO_ACTIVE_LOW>;
+	pinctrl-0 = <&sdc2_clk>, <&sdc2_cmd>, <&sdc2_data>, <&sdc2_cd_default>;
+	pinctrl-1 = <&sdc2_clk_sleep>, <&sdc2_cmd_sleep>, <&sdc2_data_sleep>, <&sdc2_cd_default>;
+	pinctrl-names = "default", "sleep";
+	vmmc-supply = <&vreg_l9c_2p96>;
+	vqmmc-supply = <&vreg_l6c_2p96>;
+	no-sdio;
+	no-mmc;
+	status = "okay";
+};

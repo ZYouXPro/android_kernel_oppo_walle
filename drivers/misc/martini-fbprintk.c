@@ -552,10 +552,23 @@ static int __init martini_fb_probe_init(void)
 	int ret;
 
 	pr_notice("MARTINI618_FB_CORE reached\n");
-	if (!(of_machine_is_compatible("qcom,lahaina") ||
-	      (of_machine_is_compatible("oneplus,martini") &&
-	       of_machine_is_compatible("qcom,sm8350"))) ||
-	    of_property_read_u32(of_root, "oplus,dtsi_no", &project) || project != 20820) {
+	bool is_sm7325 = of_machine_is_compatible("qcom,yupik") ||
+			 of_machine_is_compatible("qcom,sm7325");
+
+	if (of_property_read_u32(of_root, "oplus,dtsi_no", &project)) {
+		pr_warn("MARTINI618_FB_SKIP: missing oplus,dtsi_no\n");
+		return 0;
+	}
+	if (is_sm7325) {
+		if (project != 21075 && project != 22831 && project != 21643 &&
+		    project != 22813 && project != 22867) {
+			pr_warn("MARTINI618_FB_SKIP: unexpected SM7325 project %u\n", project);
+			return 0;
+		}
+	} else if (!(of_machine_is_compatible("qcom,lahaina") ||
+		     (of_machine_is_compatible("oneplus,martini") &&
+		      of_machine_is_compatible("qcom,sm8350"))) ||
+		   project != 20820) {
 		pr_warn("MARTINI618_FB_SKIP: expected Martini project 20820\n");
 		return 0;
 	}
@@ -567,8 +580,9 @@ static int __init martini_fb_probe_init(void)
 	BUILD_BUG_ON(FB_BYTES > SPLASH_SIZE);
 
 	rmem = find_splash();
-	if (!rmem || rmem->size != SPLASH_SIZE ||
-	    rmem->base != 0xe4d00000) {
+	if (!rmem ||
+	    (is_sm7325 ? (rmem->base != 0xe1000000 || rmem->size < FB_BYTES) :
+			 (rmem->base != 0xe4d00000 || rmem->size != SPLASH_SIZE))) {
 		pr_warn("MARTINI618_FB_SKIP: unrecognized splash reservation\n");
 		return 0;
 	}
@@ -604,7 +618,7 @@ static int __init martini_fb_probe_init(void)
 	if (ret)
 		pr_warn("panic snapshot unavailable (%d)\n", ret);
 	trace_on_screen = of_property_present(of_root, "oneplus,martini-ram-probe") &&
-			  of_machine_is_compatible("oneplus,martini");
+			  (of_machine_is_compatible("oneplus,martini") || is_sm7325);
 	WRITE_ONCE(trace_hal, trace_on_screen &&
 		   of_property_present(of_root, "oneplus,martini-hal-trace"));
 	WRITE_ONCE(trace_qseed, trace_hal &&

@@ -190,9 +190,11 @@ static void __init setup_machine_fdt(phys_addr_t dt_phys)
 	if (!ret) {
 		scan_fdt = martini_active_dtb;
 
+#ifdef CONFIG_MARTINI_EARLY_RAM_CHECKPOINT
 /* MARTINI_EARLY_RAM_CHECKPOINT_V1 setup */
 	writeq(0x5254484454465431ULL,
 	       (void __iomem *)early_ioremap(3922423816, 8));
+#endif
 		scan_phys = __pa_symbol(martini_active_dtb);
 		pr_notice("MARTINI618_FDT: using embedded GCC/RPMh tree\n");
 	} else {

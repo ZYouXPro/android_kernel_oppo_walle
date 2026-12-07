@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * realme Q3s / realme 9 5G SE (RMX3461, ice, 21643)
+ */
+
+/dts-v1/;
+
+#include "sm7325-oplus-walle-common.dtsi"
+
+/ {
+	model = "realme Q3s (ice, 21643, SM7325)";
+	compatible = "realme,ice", "qcom,sm7325";
+	qcom,board-id = <34 0>;
+	oplus,dtsi_no = <21643>;
+};
+
+&panel {
+	compatible = "ilitek,ili7807s-oplus21643";
+};

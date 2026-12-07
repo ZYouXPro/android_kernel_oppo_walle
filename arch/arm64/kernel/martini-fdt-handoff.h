@@ -15,7 +15,11 @@
 #include <linux/sizes.h>
 
 static const unsigned char martini_stage_dtb[] __initconst __aligned(8) = {
+#ifdef CONFIG_OPLUS_SM7325_FDT_HANDOFF
+#include "sm7325-stage-dtb.inc"
+#else
 #include "martini-stage-dtb.inc"
+#endif
 };
 
 /* Unflattened nodes can retain pointers into the blob after free_initmem(). */
@@ -62,7 +66,7 @@ static int __init martini_copy_chosen(void *dst, const void *stock)
 }
 
 #ifdef MARTINI_SHARED_RECOVERY
-static int __init martini_select_panel(void *dst)
+static int __init __maybe_unused martini_select_panel(void *dst)
 {
 	static const char dvt[] =
 		"msm_drm.dsi_display0=qcom,mdss_dsi_samsung_ams662zs01_dvt_dsc_cmd:";
@@ -112,7 +116,7 @@ static int __init martini_select_panel(void *dst)
 	return ret ?: fdt_setprop_string(dst, panel, "status", "okay");
 }
 
-static int __init martini_add_reboot_mode(void *dst, const void *stock)
+static int __init __maybe_unused martini_add_reboot_mode(void *dst, const void *stock)
 {
 	static const char compatibles[] = "syscon\0simple-mfd";
 	fdt32_t regs[] = {
@@ -198,7 +202,7 @@ static int __init martini_copy_android_firmware(void *dst, const void *stock)
 #endif
 
 #ifdef MARTINI_FIRSTSTAGE_PAIR_USB
-static int __init martini_enable_paired_usb(void *dst, const void *stock)
+static int __init __maybe_unused martini_enable_paired_usb(void *dst, const void *stock)
 {
 	static const char * const paths[] = {
 		"/soc@0/rsc@18200000/regulators-0/ldo2",
@@ -290,7 +294,7 @@ static int __init martini_rename_node(void *fdt, const char *old_path,
 	return 0;
 }
 
-static int __init martini_use_stock_device_names(void *dst)
+static int __init __maybe_unused martini_use_stock_device_names(void *dst)
 {
 	int ret = martini_rename_node(dst, "/soc@0/usb@a6f8800/usb@a600000",
 				      "/soc@0/usb@a6f8800/dwc3@a600000");
@@ -361,7 +365,7 @@ static int __init martini_add_ice_probe(void *dst, const void *stock)
 
 #ifdef MARTINI_NATIVE_HWKM_PROBE
 /* Validate the stock HWKM resource before using the ACK RPMh provider. */
-static int __init martini_add_hwkm_probe(void *dst, const void *stock)
+static int __init __maybe_unused martini_add_hwkm_probe(void *dst, const void *stock)
 {
 #ifndef MARTINI_NATIVE_HWKM_STORAGE
 	static const char reg_names[] = "master\0slave";
@@ -536,7 +540,7 @@ static int __init martini_add_qsee_cma(void *dst, const void *stock)
 }
 #endif
 
-static int __init martini_keep_reservations(void *dst, const void *stock)
+static int __init __maybe_unused martini_keep_reservations(void *dst, const void *stock)
 {
 	int src_root = fdt_path_offset(stock, "/reserved-memory");
 	int dst_root = fdt_path_offset(dst, "/reserved-memory");
@@ -607,6 +611,283 @@ static int __init martini_keep_reservations(void *dst, const void *stock)
 	return node == -FDT_ERR_NOTFOUND ? 0 : node;
 }
 
+#ifdef CONFIG_OPLUS_SM7325_FDT_HANDOFF
+static bool __init sm7325_oplus_project_ok(u32 proj)
+{
+	return proj == 21075 || proj == 22831 || proj == 21643 ||
+	       proj == 22813 || proj == 22867;
+}
+
+static int __init sm7325_add_reboot_mode(void *dst, const void *stock)
+{
+	static const char compatibles[] = "syscon\0simple-mfd";
+	fdt32_t regs[] = {
+		cpu_to_fdt32(0), cpu_to_fdt32(0x146aa000),
+		cpu_to_fdt32(0), cpu_to_fdt32(0x1000),
+	};
+	const fdt32_t *reg;
+	int imem, restart, len, ret;
+
+	imem = fdt_path_offset(stock, "/soc/qcom,msm-imem@146aa000");
+	if (imem < 0 || fdt_node_check_compatible(stock, imem, "qcom,msm-imem"))
+		return 0;
+	restart = fdt_subnode_offset(stock, imem, "restart_reason@65c");
+	if (restart < 0)
+		return 0;
+	reg = fdt_getprop(stock, restart, "reg", &len);
+	if (!reg || len != 2 * sizeof(*reg) || fdt32_ld(reg) != 0x65c)
+		return 0;
+
+	imem = fdt_add_subnode(dst, 0, "syscon@146aa000");
+	if (imem < 0)
+		return imem;
+	ret = fdt_setprop(dst, imem, "compatible", compatibles, sizeof(compatibles));
+	if (!ret)
+		ret = fdt_setprop(dst, imem, "reg", regs, sizeof(regs));
+	if (ret)
+		return ret;
+	restart = fdt_add_subnode(dst, imem, "reboot-mode");
+	if (restart < 0)
+		return restart;
+	ret = fdt_setprop_string(dst, restart, "compatible", "syscon-reboot-mode");
+	if (!ret)
+		ret = fdt_setprop_u32(dst, restart, "offset", 0x65c);
+	if (!ret)
+		ret = fdt_setprop_u32(dst, restart, "mode-normal", 0x77665501);
+	if (!ret)
+		ret = fdt_setprop_u32(dst, restart, "mode-recovery", 0x77665502);
+	if (!ret)
+		ret = fdt_setprop_u32(dst, restart, "mode-bootloader", 0x77665500);
+	return ret;
+}
+
+static int __init sm7325_keep_reservations(void *dst, const void *stock)
+{
+	int src_root = fdt_path_offset(stock, "/reserved-memory");
+	int dst_root = fdt_path_offset(dst, "/reserved-memory");
+	int count = fdt_num_mem_rsv(stock);
+	int i, node;
+
+	if (src_root < 0 || dst_root < 0 || count < 0 || count > 32 ||
+	    !martini_cells_match(stock, src_root) || !martini_cells_match(dst, dst_root))
+		return -FDT_ERR_BADVALUE;
+
+	for (i = 0; i < count; i++) {
+		u64 base, size;
+		int ret = fdt_get_mem_rsv(stock, i, &base, &size);
+
+		if (!ret)
+			ret = fdt_add_mem_rsv(dst, base, size);
+		if (ret)
+			return ret;
+	}
+
+	fdt_for_each_subnode(node, stock, src_root) {
+		const fdt64_t *range;
+		const char *status, *name, *label;
+		u64 base, sz;
+		bool nomap;
+		int other, len, ret;
+
+		status = fdt_getprop(stock, node, "status", &len);
+		if (status && len == sizeof("disabled") && !memcmp(status, "disabled", len))
+			continue;
+		range = fdt_getprop(stock, node, "reg", &len);
+		if (!range && len == -FDT_ERR_NOTFOUND)
+			continue;
+		if (!range || len != 2 * sizeof(*range))
+			continue;
+		base = fdt64_ld(range);
+		sz = fdt64_ld(range + 1);
+		if (!sz)
+			continue;
+		nomap = fdt_getprop(stock, node, "no-map", NULL) != NULL;
+
+		/* Find matching region by base address or exact range in dst */
+		fdt_for_each_subnode(other, dst, dst_root) {
+			const fdt64_t *cand;
+			int clen;
+
+			cand = fdt_getprop(dst, other, "reg", &clen);
+			if (cand && clen == len && fdt64_ld(cand) == base)
+				break;
+		}
+		if (other < 0) {
+			name = fdt_get_name(stock, node, NULL);
+			if (!name)
+				continue;
+			other = fdt_add_subnode(dst, dst_root, name);
+			if (other == -FDT_ERR_EXISTS)
+				other = fdt_subnode_offset(dst, dst_root, name);
+			if (other < 0)
+				return other;
+			ret = fdt_setprop(dst, other, "reg", range, len);
+			if (ret)
+				return ret;
+		} else if (base == 0xe1000000) {
+			ret = fdt_setprop(dst, other, "reg", range, len);
+			if (ret)
+				return ret;
+		}
+
+		if (base == 0xe1000000) {
+			/* Ensure splash is mappable by fbprintk and carries cont_splash_region */
+			ret = fdt_delprop(dst, other, "no-map");
+			if (ret && ret != -FDT_ERR_NOTFOUND)
+				return ret;
+			label = fdt_getprop(stock, node, "label", &len);
+			if (label && len > 0) {
+				ret = fdt_setprop(dst, other, "label", label, len);
+				if (ret)
+					return ret;
+			}
+		} else if (nomap) {
+			ret = fdt_setprop(dst, other, "no-map", NULL, 0);
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
+}
+
+static int __init sm7325_add_hwkm_storage(void *dst, const void *stock)
+{
+	const fdt32_t reg[] = {
+		cpu_to_fdt32(0), cpu_to_fdt32(0x010c0000),
+		cpu_to_fdt32(0), cpu_to_fdt32(0x9000),
+		cpu_to_fdt32(0), cpu_to_fdt32(0x01d90000),
+		cpu_to_fdt32(0), cpu_to_fdt32(0x9000),
+	};
+	const fdt32_t ranges[] = {
+		cpu_to_fdt32(0), cpu_to_fdt32(0x01d88000),
+		cpu_to_fdt32(0), cpu_to_fdt32(0x8000),
+		reg[0], reg[1], reg[2], reg[3],
+		reg[4], reg[5], reg[6], reg[7],
+	};
+	const fdt32_t rates[] = {
+		cpu_to_fdt32(0), cpu_to_fdt32(0),
+		cpu_to_fdt32(75000000), cpu_to_fdt32(75000000),
+	};
+	static const char clocks[] = "martini_ice\0martini_hwkm";
+	static const char resources[] = "host\0martini_ice\0martini_master\0martini_slave";
+	fdt32_t clock_specs[4];
+	int hwkm, ack_rpmh, node, gcc, ret;
+	uint32_t rpmh_ph, gcc_ph;
+
+	hwkm = fdt_path_offset(stock, "/soc/hwkm@10c0000");
+	ack_rpmh = fdt_path_offset(dst, "/soc@0/rsc@18200000/clock-controller");
+	node = fdt_path_offset(dst, "/soc@0/ufshc@1d84000");
+	gcc = fdt_path_offset(dst, "/soc@0/clock-controller@100000");
+	if (hwkm < 0 || ack_rpmh < 0 || node < 0 || gcc < 0)
+		return 0;
+	rpmh_ph = fdt_get_phandle(dst, ack_rpmh);
+	gcc_ph = fdt_get_phandle(dst, gcc);
+	if (!rpmh_ph || !gcc_ph)
+		return 0;
+
+	clock_specs[0] = cpu_to_fdt32(gcc_ph);
+	clock_specs[1] = cpu_to_fdt32(127); /* GCC_UFS_PHY_ICE_CORE_CLK on SC7280/SM7325 */
+	clock_specs[2] = cpu_to_fdt32(rpmh_ph);
+	clock_specs[3] = cpu_to_fdt32(24);  /* RPMH_HWKM_CLK */
+
+	ret = fdt_appendprop(dst, node, "reg", ranges, sizeof(ranges));
+	if (!ret)
+		ret = fdt_setprop(dst, node, "reg-names", resources, sizeof(resources));
+	if (!ret)
+		ret = fdt_appendprop(dst, node, "clocks", clock_specs, sizeof(clock_specs));
+	if (!ret)
+		ret = fdt_appendprop(dst, node, "clock-names", clocks, sizeof(clocks));
+	if (!ret)
+		ret = fdt_appendprop(dst, node, "freq-table-hz", rates, sizeof(rates));
+	if (!ret)
+		ret = fdt_setprop(dst, node, "oneplus,martini-hwkm-v1", NULL, 0);
+	return ret;
+}
+
+static int __init martini_prepare_fdt(void *dst, size_t capacity,
+				      const void *stage, size_t stage_size,
+				      const void *stock, size_t stock_size)
+{
+	const fdt32_t *project;
+	const fdt64_t *ranges;
+	u32 proj = 0;
+	int len, from, to, i, ret;
+
+	if (!stock || stock_size < sizeof(struct fdt_header) ||
+	    fdt_check_header(stock) || fdt_totalsize(stock) > stock_size ||
+	    fdt_check_header(stage) || fdt_totalsize(stage) != stage_size)
+		return -FDT_ERR_BADMAGIC;
+	if (fdt_node_check_compatible(stock, 0, "qcom,yupik") ||
+	    fdt_node_check_compatible(stage, 0, "qcom,sm7325") ||
+	    !martini_cells_match(stock, 0) || !martini_cells_match(stage, 0))
+		return -FDT_ERR_BADVALUE;
+
+	project = fdt_getprop(stock, 0, "oplus,dtsi_no", &len);
+	if (!project || len < sizeof(*project) || (len % sizeof(*project)))
+		return -FDT_ERR_BADVALUE;
+	for (i = 0; i < len / sizeof(*project); i++) {
+		u32 p = fdt32_ld(project + i);
+		if (sm7325_oplus_project_ok(p)) {
+			proj = p;
+			break;
+		}
+	}
+	if (!proj)
+		return -FDT_ERR_BADVALUE;
+
+	from = fdt_path_offset(stock, "/memory");
+	to = fdt_path_offset(stage, "/memory@80000000");
+	if (from < 0 || to < 0)
+		return -FDT_ERR_NOTFOUND;
+	ranges = fdt_getprop(stock, from, "reg", &len);
+	if (!ranges || len < 16 || len > 16 * 16 || len % 16)
+		return -FDT_ERR_BADVALUE;
+	for (i = 0; i < len / 8; i += 2) {
+		u64 base = fdt64_ld(ranges + i), size = fdt64_ld(ranges + i + 1);
+		if (!size || base + size < base || ((base | size) & 4095))
+			return -FDT_ERR_BADVALUE;
+	}
+
+	ret = fdt_open_into(stage, dst, capacity);
+	if (!ret)
+		ret = fdt_setprop_u32(dst, 0, "oplus,dtsi_no", proj);
+	if (!ret)
+		ret = fdt_setprop(dst, to, "reg", ranges, len);
+	if (!ret)
+		ret = martini_copy_chosen(dst, stock);
+	if (!ret)
+		ret = sm7325_add_reboot_mode(dst, stock);
+#ifdef MARTINI_FIRSTSTAGE_RO
+	if (!ret)
+		ret = martini_copy_android_firmware(dst, stock);
+#endif
+	if (!ret)
+		ret = sm7325_keep_reservations(dst, stock);
+	if (!ret) {
+		/* Yupik stock TLMM excludes GPIOs 32-33 and 48-51 */
+		fdt32_t reserved[] = {
+			cpu_to_fdt32(32), cpu_to_fdt32(2),
+			cpu_to_fdt32(48), cpu_to_fdt32(4),
+		};
+		int tlmm = fdt_path_offset(dst, "/soc@0/pinctrl@f100000");
+		if (tlmm >= 0 && !fdt_node_check_compatible(dst, tlmm, "qcom,sc7280-tlmm"))
+			ret = fdt_setprop(dst, tlmm, "gpio-reserved-ranges",
+					  reserved, sizeof(reserved));
+	}
+	if (!ret)
+		ret = sm7325_add_hwkm_storage(dst, stock);
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-ram-probe", NULL, 0);
+	if (!ret) {
+		int r1 = martini_rename_node(dst, "/soc@0/usb@a600000", "dwc3@a600000");
+		if (r1 && r1 != -FDT_ERR_NOTFOUND)
+			ret = r1;
+		if (!ret)
+			ret = martini_rename_node(dst, "/soc@0", "/soc");
+	}
+	return ret ? ret : fdt_pack(dst);
+}
+#else
 static int __init martini_prepare_fdt(void *dst, size_t capacity,
 				     const void *stage, size_t stage_size,
 				     const void *stock, size_t stock_size)
@@ -732,3 +1013,5 @@ static int __init martini_prepare_fdt(void *dst, size_t capacity,
 #endif
 	return ret ? ret : fdt_pack(dst);
 }
+
+#endif /* CONFIG_OPLUS_SM7325_FDT_HANDOFF */

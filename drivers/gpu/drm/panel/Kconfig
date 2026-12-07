@@ -275,6 +275,17 @@ config DRM_PANEL_ILITEK_ILI9881C
 	  Say Y if you want to enable support for panels based on the
 	  Ilitek ILI9881c controller.
 
+config DRM_PANEL_ILITEK_ILI7807S
+	tristate "Ilitek ILI7807S-based OPLUS DSC LCD panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	help
+	  Say Y if you want to enable support for the Ilitek ILI7807S FHD+
+	  DSC TFT LCD panel used on OPPO K9s (walle) and realme Q3s (ice).
+
 config DRM_PANEL_ILITEK_ILI9882T
 	tristate "Ilitek ILI9882t-based panels"
 	depends on OF

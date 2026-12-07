@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * OPPO K9s / OPPO K10 Vitality Edition (PERM10, walle, 21075 / 22831)
+ */
+
+/dts-v1/;
+
+#include "sm7325-oplus-walle-common.dtsi"
+
+/ {
+	model = "OPPO K9s (walle, 21075/22831, SM7325)";
+	compatible = "oppo,walle", "qcom,sm7325";
+	qcom,board-id = <34 0>;
+	oplus,dtsi_no = <21075>;
+};
+
+&panel {
+	compatible = "ilitek,ili7807s-oplus21075";
+};
