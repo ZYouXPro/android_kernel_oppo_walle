@@ -22,24 +22,34 @@ static int martini_dpu_add_crtc_caps(struct drm_crtc *crtc, struct dpu_kms *kms)
 		return 0;
 
 	/* dpu_kms_hw_init() holds the runtime PM reference across CRTC init. */
-	len = scnprintf(data, sizeof(data),
-			"hw_version=%u\nmax_linewidth=%u\nmax_blendstages=%u\n"
-			"qseed_type=qseed3lite\nhas_src_split=%u\n"
-			"max_bandwidth_low=%llu\nmax_bandwidth_high=%llu\n"
-			"min_core_ib=%llu\nmin_llcc_ib=%llu\nmin_dram_ib=%llu\n"
-			"max_mdp_clk=%llu\nmin_prefill_lines=%u\n"
-			"undersized_prefill_lines=%u\nxtra_prefill_lines=%u\n"
-			"macrotile_prefill_lines=%u\nyuv_nv12_prefill_lines=%u\n"
-			"linear_prefill_lines=%u\ndownscaling_prefill_lines=%u\n",
-			readl_relaxed(kms->mmio), caps->max_mixer_width,
-			caps->max_mixer_blendstages, caps->has_src_split,
-			(u64)perf->max_bw_low * 1000, (u64)perf->max_bw_high * 1000,
-			(u64)perf->min_core_ib * 1000, (u64)perf->min_llcc_ib * 1000,
-			(u64)perf->min_dram_ib * 1000, kms->perf.max_core_clk_rate,
-			perf->min_prefill_lines, perf->undersized_prefill_lines,
-			perf->xtra_prefill_lines, perf->macrotile_prefill_lines,
-			perf->yuv_nv12_prefill_lines, perf->linear_prefill_lines,
-			perf->downscaling_prefill_lines);
+	{
+		bool is_sm7325 = of_machine_is_compatible("qcom,sm7325");
+		u64 max_clk = kms->perf.max_core_clk_rate ?: (is_sm7325 ? 608000000ULL : 0);
+
+		len = scnprintf(data, sizeof(data),
+				"hw_version=%u\nmax_linewidth=%u\nmax_blendstages=%u\n"
+				"qseed_type=qseed3lite\nhas_src_split=%u\n"
+				"max_bandwidth_low=%llu\nmax_bandwidth_high=%llu\n"
+				"min_core_ib=%llu\nmin_llcc_ib=%llu\nmin_dram_ib=%llu\n"
+				"max_mdp_clk=%llu\nmin_prefill_lines=%u\n"
+				"undersized_prefill_lines=%u\nxtra_prefill_lines=%u\n"
+				"macrotile_prefill_lines=%u\nyuv_nv12_prefill_lines=%u\n"
+				"linear_prefill_lines=%u\ndownscaling_prefill_lines=%u\n"
+				"amortizable_threshold=%u\nnum_mnoc_ports=%u\naxi_bus_width=%u\n",
+				readl_relaxed(kms->mmio), caps->max_mixer_width,
+				caps->max_mixer_blendstages, caps->has_src_split,
+				(u64)perf->max_bw_low * 1000, (u64)perf->max_bw_high * 1000,
+				(u64)perf->min_core_ib * 1000, (u64)perf->min_llcc_ib * 1000,
+				(u64)perf->min_dram_ib * 1000, max_clk,
+				perf->min_prefill_lines,
+				perf->undersized_prefill_lines ?: (is_sm7325 ? 2 : 0),
+				perf->xtra_prefill_lines ?: (is_sm7325 ? 2 : 0),
+				perf->macrotile_prefill_lines ?: (is_sm7325 ? 4 : 0),
+				perf->yuv_nv12_prefill_lines ?: (is_sm7325 ? 8 : 0),
+				perf->linear_prefill_lines ?: (is_sm7325 ? 1 : 0),
+				perf->downscaling_prefill_lines ?: (is_sm7325 ? 1 : 0),
+				is_sm7325 ? 25 : 0, is_sm7325 ? 2 : 0, is_sm7325 ? 32 : 0);
+	}
 
 	blob = drm_property_create_blob(dev, len, data);
 	if (IS_ERR(blob))

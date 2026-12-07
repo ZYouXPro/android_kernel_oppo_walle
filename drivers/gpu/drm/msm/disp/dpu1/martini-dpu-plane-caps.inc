@@ -37,7 +37,7 @@ static int martini_dpu_add_plane_caps(struct drm_plane *plane,
 		pipe_index = pipe->id - SSPP_DMA0;
 
 	/* Each token is at most 23 bytes including its leading separator. */
-	size = 256 + plane->format_count * plane->modifier_count * 24;
+	size = 384 + plane->format_count * plane->modifier_count * 24;
 	caps = kmalloc(size, GFP_KERNEL);
 	if (!caps)
 		return -ENOMEM;
@@ -46,9 +46,16 @@ static int martini_dpu_add_plane_caps(struct drm_plane *plane,
 			"max_linewidth=%u\nmax_upscale=%u\nmax_downscale=%u\n"
 			"max_horizontal_deci=0\nmax_vertical_deci=0\npipe_idx=%d\n",
 			catalog->caps->max_linewidth, upscale, downscale, pipe_index);
-	if (pipe && pipe->sblk->max_per_pipe_bw)
-		len += scnprintf(caps + len, size - len, "max_per_pipe_bw=%llu\n",
-				 (u64)pipe->sblk->max_per_pipe_bw * 1000);
+	{
+		u64 max_pipe_bw = pipe ? (u64)pipe->sblk->max_per_pipe_bw * 1000 : 0;
+
+		if (!max_pipe_bw && of_machine_is_compatible("qcom,sm7325"))
+			max_pipe_bw = 4300000000ULL;
+		if (max_pipe_bw)
+			len += scnprintf(caps + len, size - len,
+					 "max_per_pipe_bw=%llu\nmax_per_pipe_bw_high=%llu\n",
+					 max_pipe_bw, max_pipe_bw);
+	}
 
 	len += scnprintf(caps + len, size - len, "pixel_formats=");
 	for (i = 0; i < plane->format_count; i++) {
