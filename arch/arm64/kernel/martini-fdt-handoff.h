@@ -23,7 +23,7 @@ static const unsigned char martini_stage_dtb[] __initconst __aligned(8) = {
 };
 
 /* Unflattened nodes can retain pointers into the blob after free_initmem(). */
-static unsigned char martini_active_dtb[SZ_256K] __ro_after_init __aligned(8);
+static unsigned char martini_active_dtb[SZ_512K] __ro_after_init __aligned(8);
 #endif
 
 static bool __init martini_cells_match(const void *fdt, int node)
@@ -703,14 +703,19 @@ static int __init sm7325_keep_reservations(void *dst, const void *stock)
 			continue;
 		nomap = fdt_getprop(stock, node, "no-map", NULL) != NULL;
 
-		/* Find matching region by base address or exact range in dst */
+		/* Find matching or already-covering region in dst */
 		fdt_for_each_subnode(other, dst, dst_root) {
 			const fdt64_t *cand;
 			int clen;
 
 			cand = fdt_getprop(dst, other, "reg", &clen);
-			if (cand && clen == len && fdt64_ld(cand) == base)
-				break;
+			if (cand && clen == len) {
+				u64 cbase = fdt64_ld(cand);
+				u64 csz = fdt64_ld(cand + 1);
+				if (cbase == base ||
+				    (base >= cbase && base + sz <= cbase + csz))
+					break;
+			}
 		}
 		if (other < 0) {
 			name = fdt_get_name(stock, node, NULL);
@@ -858,8 +863,11 @@ static int __init martini_prepare_fdt(void *dst, size_t capacity,
 	if (!ret)
 		ret = sm7325_add_reboot_mode(dst, stock);
 #ifdef MARTINI_FIRSTSTAGE_RO
-	if (!ret)
-		ret = martini_copy_android_firmware(dst, stock);
+	if (!ret && fdt_path_offset(stock, "/firmware/android/vbmeta") >= 0) {
+		int avb_ret = martini_copy_android_firmware(dst, stock);
+		if (avb_ret && avb_ret != -FDT_ERR_BADVALUE)
+			ret = avb_ret;
+	}
 #endif
 	if (!ret)
 		ret = sm7325_keep_reservations(dst, stock);
@@ -870,7 +878,7 @@ static int __init martini_prepare_fdt(void *dst, size_t capacity,
 			cpu_to_fdt32(48), cpu_to_fdt32(4),
 		};
 		int tlmm = fdt_path_offset(dst, "/soc@0/pinctrl@f100000");
-		if (tlmm >= 0 && !fdt_node_check_compatible(dst, tlmm, "qcom,sc7280-tlmm"))
+		if (tlmm >= 0 && !fdt_node_check_compatible(dst, tlmm, "qcom,sc7280-pinctrl"))
 			ret = fdt_setprop(dst, tlmm, "gpio-reserved-ranges",
 					  reserved, sizeof(reserved));
 	}
@@ -879,7 +887,7 @@ static int __init martini_prepare_fdt(void *dst, size_t capacity,
 	if (!ret)
 		ret = fdt_setprop(dst, 0, "oneplus,martini-ram-probe", NULL, 0);
 	if (!ret) {
-		int r1 = martini_rename_node(dst, "/soc@0/usb@a600000", "dwc3@a600000");
+		int r1 = martini_rename_node(dst, "/soc@0/usb@a600000", "/soc@0/dwc3@a600000");
 		if (r1 && r1 != -FDT_ERR_NOTFOUND)
 			ret = r1;
 		if (!ret)
