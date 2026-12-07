@@ -1069,6 +1069,10 @@ static int rpmhpd_probe(struct platform_device *pdev)
 
 static void rpmhpd_sync_state(struct device *dev)
 {
+#ifdef CONFIG_OPLUS_SM7325_FDT_HANDOFF
+	/* Preserve bootloader MMCX/CX power domain state for continuous splash */
+	return;
+#else
 	const struct rpmhpd_desc *desc = of_device_get_match_data(dev);
 	struct rpmhpd **rpmhpds = desc->rpmhpds;
 	unsigned int corner;
@@ -1095,6 +1099,7 @@ static void rpmhpd_sync_state(struct device *dev)
 			dev_err(dev, "failed to sync %s\n", pd->res_name);
 	}
 	mutex_unlock(&rpmhpd_lock);
+#endif
 }
 
 static struct platform_driver rpmhpd_driver = {
