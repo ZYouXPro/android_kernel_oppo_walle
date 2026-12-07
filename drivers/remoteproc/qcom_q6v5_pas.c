@@ -741,6 +741,9 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	}
 
 	rproc->auto_boot = desc->auto_boot;
+	if (of_machine_is_compatible("qcom,sm7325") &&
+	    of_device_is_compatible(pdev->dev.of_node, "qcom,sc7280-adsp-pas"))
+		rproc->auto_boot = false;
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;
@@ -812,6 +815,10 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	    of_device_is_compatible(pdev->dev.of_node, "qcom,sm8350-mpss-pas")) {
 		pas->modem_start_deadline = jiffies + msecs_to_jiffies(35000);
 		schedule_delayed_work(&pas->modem_start_work, msecs_to_jiffies(8000));
+	} else if (of_machine_is_compatible("qcom,sm7325") &&
+		   of_device_is_compatible(pdev->dev.of_node, "qcom,sc7280-adsp-pas")) {
+		pas->modem_start_deadline = jiffies + msecs_to_jiffies(35000);
+		schedule_delayed_work(&pas->modem_start_work, msecs_to_jiffies(1500));
 	}
 
 	return 0;

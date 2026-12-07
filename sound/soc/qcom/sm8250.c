@@ -231,7 +231,8 @@ static int sm8250_platform_probe(struct platform_device *pdev)
 		return ret;
 
 	card->driver_name = of_device_get_match_data(dev);
-	if (of_device_is_compatible(dev->of_node, "oneplus,martini-sndcard")) {
+	if (of_device_is_compatible(dev->of_node, "oneplus,martini-sndcard") ||
+	    of_device_is_compatible(dev->of_node, "oplus,sm7325-sndcard")) {
 		card->controls = &martini_cvd_version;
 		card->num_controls = 1;
 	}
@@ -246,6 +247,7 @@ static const struct of_device_id snd_sm8250_dt_match[] = {
 	{ .compatible = "qcom,qrb5165-rb5-sndcard", .data = "sm8250" },
 	{ .compatible = "qcom,sm8250-sndcard", .data = "sm8250" },
 	{ .compatible = "oneplus,martini-sndcard", .data = "sm8350" },
+	{ .compatible = "oplus,sm7325-sndcard", .data = "sm7325" },
 	{}
 };
 
