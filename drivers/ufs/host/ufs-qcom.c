@@ -628,6 +628,14 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 
 	switch (status) {
 	case PRE_CHANGE:
+		if (host->martini_hwkm) {
+			struct martini_ufs_crypto_recovery *recovery =
+				to_hba_priv(hba)->martini_crypto;
+			if (recovery && READ_ONCE(recovery->phase) == MARTINI_UFS_CRYPTO_ONLINE) {
+				martini_ufs_crypto_fence(recovery);
+				martini_hwkm_v1_disable(host->martini_hwkm);
+			}
+		}
 		err = ufs_qcom_power_up_sequence(hba);
 		if (err)
 			return err;
@@ -642,8 +650,7 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 	case POST_CHANGE:
 		/* check if UFS PHY moved from DISABLED to HIBERN8 */
 		err = ufs_qcom_check_hibern8(hba);
-		if (!(host->martini_hwkm && of_machine_is_compatible("qcom,sm7325")))
-			ufs_qcom_enable_hw_clk_gating(hba);
+		ufs_qcom_enable_hw_clk_gating(hba);
 		if (host->martini_hwkm) {
 			if (err)
 				return err;
