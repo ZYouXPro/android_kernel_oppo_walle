@@ -28,7 +28,7 @@
 	vqmmc-supply = <&vreg_l6c_2p96>;
 	no-sdio;
 	no-mmc;
-	status = "okay";
+	status = "disabled";
 };
 
 /*

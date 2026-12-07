@@ -34,7 +34,6 @@
 	};
 
 	chosen {
-		stdout-path = "serial0:115200n8";
 	};
 
 
@@ -644,7 +643,7 @@
 };
 
 &gpu {
-	status = "okay";
+	status = "disabled";
 };
 
 &gpu_zap_shader {
@@ -655,7 +654,7 @@
 	qcom,gsi-loader = "self";
 	memory-region = <&ipa_fw_mem>;
 	firmware-name = "yupik_ipa_fws.mdt";
-	status = "okay";
+	status = "disabled";
 };
 
 &pm7325_gpios {
@@ -699,22 +698,22 @@
 
 &remoteproc_adsp {
 	firmware-name = "adsp.mdt";
-	status = "okay";
+	status = "disabled";
 };
 
 &remoteproc_cdsp {
 	firmware-name = "cdsp.mdt";
-	status = "okay";
+	status = "disabled";
 };
 
 &remoteproc_mpss {
 	firmware-name = "modem.mdt";
-	status = "okay";
+	status = "disabled";
 };
 
 &remoteproc_wpss {
 	firmware-name = "wpss.mdt";
-	status = "okay";
+	status = "disabled";
 };
 
 &tlmm {
@@ -781,7 +780,7 @@
 };
 
 &uart5 {
-	status = "okay";
+	status = "disabled";
 };
 
 &uart7 {
@@ -793,7 +792,7 @@
 		    <&bt_uart_sleep_txd>,
 		    <&bt_uart_sleep_rxd>;
 	pinctrl-names = "default", "sleep";
-	status = "okay";
+	status = "disabled";
 
 	bluetooth: bluetooth {
 		compatible = "qcom,wcn6750-bt";
@@ -852,9 +851,9 @@
 
 &venus {
 	firmware-name = "venus.mdt";
-	status = "okay";
+	status = "disabled";
 };
 
 &wifi {
-	status = "okay";
+	status = "disabled";
 };

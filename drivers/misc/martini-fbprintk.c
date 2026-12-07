@@ -50,7 +50,7 @@
 
 void martini_qseed_branch_line(unsigned int row, char *line, size_t len);
 #define FIRST_DELAY_MS	250U
-#define REPEAT_MS	2000U
+#define REPEAT_MS	500U
 
 static const struct font_desc *splash_font;
 static u8 *splash_ram;
