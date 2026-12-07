@@ -646,7 +646,8 @@
 };
 
 &gpu {
-	status = "disabled";
+	qcom,bus-table-cnoc = <0>, <100>;
+	status = "okay";
 };
 
 &gpu_zap_shader {

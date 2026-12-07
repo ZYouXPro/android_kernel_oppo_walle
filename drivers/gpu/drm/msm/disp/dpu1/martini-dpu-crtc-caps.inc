@@ -17,7 +17,8 @@ static int martini_dpu_add_crtc_caps(struct drm_crtc *crtc, struct dpu_kms *kms)
 	char data[768];
 	int len, ret;
 
-	if (!of_machine_is_compatible("oneplus,martini"))
+	if (!of_machine_is_compatible("oneplus,martini") &&
+	    !of_machine_is_compatible("qcom,sm7325"))
 		return 0;
 
 	/* dpu_kms_hw_init() holds the runtime PM reference across CRTC init. */

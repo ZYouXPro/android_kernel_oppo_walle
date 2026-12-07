@@ -1775,7 +1775,8 @@ static int dpu_plane_add_alpha_property(struct dpu_plane *pdpu)
 	struct drm_plane *plane = &pdpu->base;
 	struct drm_property *prop;
 
-	if (!of_machine_is_compatible("oneplus,martini"))
+	if (!of_machine_is_compatible("oneplus,martini") &&
+	    !of_machine_is_compatible("qcom,sm7325"))
 		return drm_plane_create_alpha_property(plane);
 
 	prop = drm_property_create_range(plane->dev, 0, "alpha", 0, U8_MAX);

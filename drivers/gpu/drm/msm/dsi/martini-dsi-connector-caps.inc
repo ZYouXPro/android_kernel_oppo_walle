@@ -43,26 +43,39 @@ static int martini_dsi_add_connector_caps(struct msm_dsi *dsi,
 	char caps[256];
 	int len, ret;
 
-	if (!of_machine_is_compatible("oneplus,martini") ||
+	bool is_sm7325 = of_machine_is_compatible("qcom,sm7325");
+
+	if ((!of_machine_is_compatible("oneplus,martini") && !is_sm7325) ||
 	    dsi->id != DSI_0 || connector->connector_type != DRM_MODE_CONNECTOR_DSI)
 		return 0;
 
 	len = scnprintf(caps, sizeof(caps),
 			"display type=primary\ndisplay config=single display\n"
-			"panel name=samsung ams662zs01 fhd cmd mode dsc dsi panel\n"
+			"panel name=%s\n"
 			"panel mode=%s\nqsync support=false\ndfps support=false\n",
+			is_sm7325 ? "21075 ds ili7807s fhd tft lcd panel with dsc" :
+				    "samsung ams662zs01 fhd cmd mode dsc dsi panel",
 			msm_dsi_is_cmd_mode(dsi) ? "command" : "video");
 	ret = martini_dsi_add_blob(connector, "capabilities", caps, len);
 	if (ret)
 		return ret;
 
-	/*
-	 * The stock 60 Hz mode uses two mixers and two DSCs on DSI0.
-	 * Use the same mode name as the panel's fixed-mode helper.
-	 */
 	dsc = msm_dsi_get_dsc_config(dsi);
-	if (msm_dsi_is_cmd_mode(dsi) && dsc && dsc->pic_width == 1080 &&
-	    dsc->pic_height == 2400 && dsc->slice_count == 2) {
+	if (is_sm7325 && dsc && dsc->pic_width == 1080 &&
+	    dsc->pic_height == 2412) {
+		mode.hdisplay = dsc->pic_width;
+		mode.vdisplay = dsc->pic_height;
+		drm_mode_set_name(&mode);
+		len = scnprintf(caps, sizeof(caps),
+				"mode_name=%s\nbit_clk_rate=1107000000\n"
+				"topology=sde_singlepipe_dsc\n"
+				"allowed_mode_switch=0\n",
+				mode.name);
+		ret = martini_dsi_add_blob(connector, "mode_properties", caps, len);
+		if (ret)
+			return ret;
+	} else if (msm_dsi_is_cmd_mode(dsi) && dsc && dsc->pic_width == 1080 &&
+		   dsc->pic_height == 2400 && dsc->slice_count == 2) {
 		mode.hdisplay = dsc->pic_width;
 		mode.vdisplay = dsc->pic_height;
 		drm_mode_set_name(&mode);

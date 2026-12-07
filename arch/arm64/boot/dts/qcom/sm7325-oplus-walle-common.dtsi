@@ -31,26 +31,38 @@
 	status = "disabled";
 };
 
-/*
- * Stage 1 bring-up: keep mdss disabled so ABL continuous splash stays active
- * and martini-fbprintk renders live 6.18 dmesg directly on the LCD screen.
- * Flip mdss / mdss_dsi / mdss_dsi_phy to "okay" once Stage 1 boot + ADB pass.
- */
+&pm8350b {
+	pm7325b_wled: backlight@fb00 {
+		compatible = "qcom,pm7325b-wled";
+		reg = <0xfb00>, <0xfc00>;
+		label = "panel0-backlight";
+		default-brightness = <2048>;
+		max-brightness = <4095>;
+		qcom,current-limit-microamp = <25000>;
+		qcom,current-boost-limit = <1225>;
+		qcom,ovp-millivolt = <29500>;
+		qcom,enabled-strings = <0 1>;
+		qcom,cabc;
+		qcom,cabc-sel = <1>;
+	};
+};
+
 &dispcc {
-	status = "disabled";
+	status = "okay";
 };
 
 &mdss {
-	status = "disabled";
+	status = "okay";
 };
 
 &mdss_dsi {
 	vdda-supply = <&vdd_a_dsi_0_1p2>;
-	status = "disabled";
+	status = "okay";
 
 	panel: panel@0 {
 		compatible = "ilitek,ili7807s-oplus21075";
 		reg = <0>;
+		backlight = <&pm7325b_wled>;
 		reset-gpios = <&tlmm 44 GPIO_ACTIVE_LOW>;
 		vddio-supply = <&vreg_l12c_1p8>;
 		pinctrl-0 = <&lcd_reset_n>, <&mdp_vsync_p>;
@@ -71,5 +83,5 @@
 
 &mdss_dsi_phy {
 	vdds-supply = <&vdd_a_dsi_0_0p9>;
-	status = "disabled";
+	status = "okay";
 };

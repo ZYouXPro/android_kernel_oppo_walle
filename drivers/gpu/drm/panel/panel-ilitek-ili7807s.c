@@ -18,6 +18,8 @@
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
 
+#include "martini-panel-oplus-power-status.inc"
+
 struct ili7807s_desc {
 	const struct drm_display_mode *mode;
 	u8 fr_sel;
@@ -174,7 +176,7 @@ static int ili7807s_off(struct ili7807s_panel *ctx)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x78, 0x07, 0x00);
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
@@ -225,6 +227,12 @@ static int ili7807s_prepare(struct drm_panel *panel)
 		goto err_ibb;
 	}
 
+	{
+		struct mipi_dsi_multi_context post_ctx = { .dsi = ctx->dsi };
+		mipi_dsi_dcs_write_seq_multi(&post_ctx, 0xff, 0x78, 0x07, 0x00);
+	}
+	martini_oplus_power_status_set(MARTINI_OPLUS_POWER_ON);
+
 	return 0;
 
 err_ibb:
@@ -243,6 +251,7 @@ static int ili7807s_unprepare(struct drm_panel *panel)
 {
 	struct ili7807s_panel *ctx = to_ili7807s(panel);
 
+	martini_oplus_power_status_set(MARTINI_OPLUS_POWER_OFF);
 	ili7807s_off(ctx);
 	if (ctx->reset_gpio)
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
@@ -361,7 +370,7 @@ static int ili7807s_probe(struct mipi_dsi_device *dsi)
 					     "Failed to get ibb regulator\n");
 	}
 
-	ctx->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+	ctx->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_ASIS);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");
