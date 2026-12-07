@@ -5,6 +5,8 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 
+void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
+
 #include "martini-hwkm-v1-packets.inc"
 #include "martini-hwkm-v1.h"
 
@@ -90,14 +92,17 @@ int martini_hwkm_v1_enable(struct martini_hwkm_v1 *ctx)
 		qti_hwkm_disable_slave_receive_mode(&ctx->hw);
 	}
 	if (!ret && of_machine_is_compatible("qcom,sm7325")) {
+		u32 ipcat = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_IPCAT_VERSION);
+		u32 tzctl = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_CTL);
+		u32 tzst = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_STATUS);
+		u32 b0ctl = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_BANK0_BANKN_CTL);
+		char note[48];
 		pr_info("SM7325_HWKM_INIT: ver=%#x ctl=%#x ipcat=%#x tzctl=%#x tzst=%#x b0ctl=%#x mclk=%lu\n",
 			readl(ctx->ice + MARTINI_ICE_VERSION),
 			readl(ctx->ice + MARTINI_ICE_CONTROL),
-			readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_IPCAT_VERSION),
-			readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_CTL),
-			readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_STATUS),
-			readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_BANK0_BANKN_CTL),
-			clk_get_rate(ctx->master_clk));
+			ipcat, tzctl, tzst, b0ctl, clk_get_rate(ctx->master_clk));
+		scnprintf(note, sizeof(note), "ip=%x tz=%x/%x b0=%x", ipcat, tzctl, tzst, b0ctl);
+		martini_probe_note(29, "HWKM", note, 0);
 	}
 	clk_disable_unprepare(ctx->master_clk);
 	if (ret)
