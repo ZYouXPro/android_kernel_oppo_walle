@@ -397,6 +397,18 @@ DEFINE_CLK_RPMH_VRM(clk8, _a, "C8A_E0", 1);
 
 DEFINE_CLK_RPMH_BCM(ce, "CE0");
 DEFINE_CLK_RPMH_BCM(hwkm, "HK0");
+
+int sm7325_rpmh_force_hwkm_clk(void);
+int sm7325_rpmh_force_hwkm_clk(void)
+{
+	if (!clk_rpmh_hwkm.dev || !clk_rpmh_hwkm.res_addr)
+		return -ENODEV;
+	mutex_lock(&rpmh_clk_lock);
+	clk_rpmh_hwkm.last_sent_aggr_state = 0;
+	mutex_unlock(&rpmh_clk_lock);
+	return clk_rpmh_bcm_send_cmd(&clk_rpmh_hwkm, true);
+}
+EXPORT_SYMBOL_GPL(sm7325_rpmh_force_hwkm_clk);
 DEFINE_CLK_RPMH_BCM(ipa, "IP0");
 DEFINE_CLK_RPMH_BCM(pka, "PKA0");
 DEFINE_CLK_RPMH_BCM(qpic_clk, "QP0");

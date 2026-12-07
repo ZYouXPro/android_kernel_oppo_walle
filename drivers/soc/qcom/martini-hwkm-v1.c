@@ -6,6 +6,7 @@
 #include <linux/of.h>
 
 void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
+int sm7325_rpmh_force_hwkm_clk(void);
 
 #include "martini-hwkm-v1-packets.inc"
 #include "martini-hwkm-v1.h"
@@ -26,6 +27,7 @@ void martini_probe_note(unsigned int row, const char *stage, const char *name, i
 struct martini_hwkm_v1 {
 	struct hwkm_device hw;
 	void __iomem *ice;
+	void __iomem *gcc_ufs;
 	struct clk *master_clk;
 	struct mutex lock;
 	struct task_struct *restore_task;
@@ -52,6 +54,8 @@ struct martini_hwkm_v1 *martini_hwkm_v1_create(struct device *dev,
 	ctx->hw.km_base = master;
 	ctx->hw.ice_base = slave;
 	ctx->ice = ice;
+	if (of_machine_is_compatible("qcom,sm7325"))
+		ctx->gcc_ufs = devm_ioremap(dev, 0x00177000, 0x100);
 	ctx->master_clk = master_clk;
 	mutex_init(&ctx->lock);
 	return ctx;
@@ -92,17 +96,16 @@ int martini_hwkm_v1_enable(struct martini_hwkm_v1 *ctx)
 		qti_hwkm_disable_slave_receive_mode(&ctx->hw);
 	}
 	if (!ret && of_machine_is_compatible("qcom,sm7325")) {
-		u32 ipcat = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_IPCAT_VERSION);
-		u32 tzctl = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_CTL);
-		u32 tzst = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_STATUS);
-		u32 b0ctl = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_BANK0_BANKN_CTL);
-		char note[48];
-		pr_info("SM7325_HWKM_INIT: ver=%#x ctl=%#x ipcat=%#x tzctl=%#x tzst=%#x b0ctl=%#x mclk=%lu\n",
-			readl(ctx->ice + MARTINI_ICE_VERSION),
-			readl(ctx->ice + MARTINI_ICE_CONTROL),
-			ipcat, tzctl, tzst, b0ctl, clk_get_rate(ctx->master_clk));
-		scnprintf(note, sizeof(note), "ip=%x tz=%x/%x b0=%x", ipcat, tzctl, tzst, b0ctl);
-		martini_probe_note(29, "HWKM", note, 0);
+		u32 ctl = readl(ctx->ice + MARTINI_ICE_CONTROL);
+		u32 gdsc = ctx->gcc_ufs ? readl_relaxed(ctx->gcc_ufs + 0x04) : 0;
+		u32 cbcr = ctx->gcc_ufs ? readl_relaxed(ctx->gcc_ufs + 0x64) : 0;
+		u32 rcgr = ctx->gcc_ufs ? readl_relaxed(ctx->gcc_ufs + 0x6c) : 0;
+		u32 cfgr = ctx->gcc_ufs ? readl_relaxed(ctx->gcc_ufs + 0x70) : 0;
+		char note[56];
+		pr_info("SM7325_HWKM_INIT: ctl=%#x gdsc=%#x cbcr=%#x rcgr=%#x/%#x\n",
+			ctl, gdsc, cbcr, rcgr, cfgr);
+		scnprintf(note, sizeof(note), "c=%x g=%x b=%x r=%x", ctl, gdsc, cbcr, cfgr);
+		martini_probe_note(29, "HWKM0", note, 0);
 	}
 	clk_disable_unprepare(ctx->master_clk);
 	if (ret)
@@ -270,23 +273,35 @@ int martini_hwkm_v1_program(struct martini_hwkm_v1 *ctx, const struct blk_crypto
 	config = ctx->ice + MARTINI_CFG_BASE + slot * MARTINI_CFG_STRIDE;
 	writel(0, config);
 	if (of_machine_is_compatible("qcom,sm7325")) {
-		u32 ice_ver = readl(ctx->ice + MARTINI_ICE_VERSION);
 		u32 ice_ctl = readl(ctx->ice + MARTINI_ICE_CONTROL);
-		u32 ice_bist = readl(ctx->ice + MARTINI_ICE_BIST);
+		u32 gdsc = ctx->gcc_ufs ? readl_relaxed(ctx->gcc_ufs + 0x04) : 0;
+		u32 cbcr = ctx->gcc_ufs ? readl_relaxed(ctx->gcc_ufs + 0x64) : 0;
+		u32 rcgr = ctx->gcc_ufs ? readl_relaxed(ctx->gcc_ufs + 0x6c) : 0;
+		u32 cfgr = ctx->gcc_ufs ? readl_relaxed(ctx->gcc_ufs + 0x70) : 0;
+		int hk_ret = sm7325_rpmh_force_hwkm_clk();
 		static bool logged;
 
+		if (ctx->gcc_ufs && (cbcr & (BIT(31) | BIT(1)))) {
+			u32 nc = (cbcr & ~BIT(1)) | BIT(0);
+			writel_relaxed(nc, ctx->gcc_ufs + 0x64);
+			mb();
+			udelay(20);
+		}
 		if (!logged) {
+			u32 cbcr2 = ctx->gcc_ufs ? readl_relaxed(ctx->gcc_ufs + 0x64) : 0;
+			u32 km_ver;
 			logged = true;
-			pr_err("SM7325_HWKM_PRE1: slot=%u ver=%#x ctl=%#x bist=%#x mclk=%lu\n",
-			       slot, ice_ver, ice_ctl, ice_bist, clk_get_rate(ctx->master_clk));
+			pr_err("HWKM1 c=%x g=%x b=%x->%x r=%x/%x hk=%d\n",
+			       ice_ctl, gdsc, cbcr, cbcr2, rcgr, cfgr, hk_ret);
+			km_ver = readl_relaxed(ctx->hw.km_base + QTI_HWKM_MASTER_RG_IPCAT_VERSION);
+			pr_err("HWKM2 km_ip=%x\n", km_ver);
 			u32 ipcat = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_IPCAT_VERSION);
 			u32 tzctl = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_CTL);
 			u32 tzst = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_STATUS);
-			pr_err("SM7325_HWKM_PRE2: ipcat=%#x tzctl=%#x tzst=%#x\n", ipcat, tzctl, tzst);
-			if ((tzctl & 0x3) != 0x3) {
+			pr_err("HWKM3 ip=%x tz=%x/%x\n", ipcat, tzctl, tzst);
+			if (!(tzctl & 0x2)) {
 				struct hwkm_cmd tp = { .op = SET_TPKEY, .set_tpkey.sks = KM_MASTER_TPKEY_SLOT };
 				struct hwkm_rsp tr = {};
-				pr_err("SM7325_HWKM_REINIT: tzctl=%#x -> re-running init+tpkey\n", tzctl);
 				qti_hwkm_ice_init_sequence(&ctx->hw);
 				qti_hwkm_enable_slave_receive_mode(&ctx->hw);
 				qti_handle_set_tpkey(&ctx->hw, &tp, &tr);
