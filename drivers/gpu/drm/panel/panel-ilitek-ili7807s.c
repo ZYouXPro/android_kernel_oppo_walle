@@ -378,10 +378,15 @@ static int ili7807s_probe(struct mipi_dsi_device *dsi)
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
-			  MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM;
+			  MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM |
+			  MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
+
+	ctx->panel.prepare_prev_first = true;
 
 	ctx->dsc.dsc_version_major = 1;
 	ctx->dsc.dsc_version_minor = 1;
+	ctx->dsc.pic_width = ctx->desc->mode->hdisplay;
+	ctx->dsc.pic_height = ctx->desc->mode->vdisplay;
 	ctx->dsc.slice_height = 12;
 	ctx->dsc.slice_width = 540;
 	ctx->dsc.slice_count = 2;

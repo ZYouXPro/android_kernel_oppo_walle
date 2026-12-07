@@ -528,8 +528,6 @@ static int martini_fb_reboot(struct notifier_block *nb,
 			     unsigned long action, void *data)
 {
 	WRITE_ONCE(panicked, true);
-	snapshot("REBOOT-HOLD15S");
-	mdelay(15000);
 	return NOTIFY_DONE;
 }
 
