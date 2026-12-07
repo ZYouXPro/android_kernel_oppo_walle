@@ -275,8 +275,11 @@ static void fb_hal_exec(const char *bin, pid_t pid)
 
 	for (i = 0; i < ARRAY_SIZE(hal_bins); i++) {
 		u16 count;
+		bool match = !strcmp(bin, hal_bins[i]);
 
-		if (strcmp(bin, hal_bins[i]))
+		if (!match && i == MARTINI_HAL_KM)
+			match = !strncmp(bin, "android.hardware.keymaster@", 27);
+		if (!match)
 			continue;
 		raw_spin_lock_irqsave(&probe_lock, flags);
 		if (!i)

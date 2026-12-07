@@ -388,6 +388,20 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (ret)
 		dev_warn(qcom->dev, "failed to enable interconnect: %d\n", ret);
 
+	if (of_machine_is_compatible("qcom,sm7325") &&
+	    qcom->mode == USB_DR_MODE_PERIPHERAL) {
+		u32 hs = readl(qcom->qscratch_base + QSCRATCH_HS_PHY_CTRL);
+		u32 ss = readl(qcom->qscratch_base + QSCRATCH_SS_PHY_CTRL);
+		u32 mask = UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL;
+
+		if ((hs & mask) != mask || !(ss & LANE0_PWR_PRESENT)) {
+			dwc3_qcom_vbus_override_enable(qcom, true);
+			dev_info_ratelimited(qcom->dev,
+					     "SM7325 USB: restored VBUS override hs=%#x ss=%#x\n",
+					     hs, ss);
+		}
+	}
+
 	/* Clear existing events from PHY related to L2 in/out */
 	for (i = 0; i < qcom->num_ports; i++) {
 		dwc3_qcom_setbits(qcom->qscratch_base,

@@ -884,6 +884,12 @@ static int __init martini_prepare_fdt(void *dst, size_t capacity,
 	}
 	/* UFS + HWKM v1 resources/clocks/freq-table-hz are defined directly in SM7325 DTS */
 	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-qsee-cma-probe", NULL, 0);
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-hal-trace", NULL, 0);
+	if (!ret)
+		ret = fdt_setprop(dst, 0, "oneplus,martini-qseed-trace", NULL, 0);
+	if (!ret)
 		ret = fdt_setprop(dst, 0, "oneplus,martini-ram-probe", NULL, 0);
 	if (!ret) {
 		int r1 = martini_rename_node(dst, "/soc@0/usb@a600000", "/soc@0/dwc3@a600000");

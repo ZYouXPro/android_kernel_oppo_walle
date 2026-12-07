@@ -151,7 +151,8 @@ static int __init ion_cma_heap_init(void)
 	int ret;
 	int nr = 0;
 
-	if (!of_machine_is_compatible("oneplus,martini"))
+	if (!of_machine_is_compatible("oneplus,martini") &&
+	    !of_machine_is_compatible("qcom,sm7325"))
 		return -ENODEV;
 
 	ret = cma_for_each_area(__ion_add_cma_heap, &nr);

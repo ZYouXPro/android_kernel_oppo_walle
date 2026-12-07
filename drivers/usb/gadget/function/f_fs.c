@@ -2205,7 +2205,8 @@ static struct ffs_data *ffs_data_new(const char *dev_name)
 	init_completion(&ffs->ep0req_completion);
 
 	/* Keep the wakeup source alive for all transfers on this mount. */
-	if (of_machine_is_compatible("oneplus,martini") && !strcmp(dev_name, "adb")) {
+	if ((of_machine_is_compatible("oneplus,martini") ||
+	     of_machine_is_compatible("qcom,sm7325")) && !strcmp(dev_name, "adb")) {
 		ffs->adb_wakeup = wakeup_source_register(NULL, "martini-adb-usb");
 		if (!ffs->adb_wakeup)
 			pr_warn("martini-adb-usb: could not register wakeup source\n");
