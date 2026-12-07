@@ -833,6 +833,10 @@
 	qcom,select-utmi-as-pipe-clk;
 	dr_mode = "peripheral";
 	maximum-speed = "high-speed";
+	snps,dis_enblslpm_quirk;
+	snps,dis-u1-entry-quirk;
+	snps,dis-u2-entry-quirk;
+	tx-fifo-resize;
 	phys = <&usb_1_hsphy>;
 	phy-names = "usb2-phy";
 	status = "okay";

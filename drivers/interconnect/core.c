@@ -1196,6 +1196,10 @@ static int of_count_icc_providers(struct device_node *np)
 
 void icc_sync_state(struct device *dev)
 {
+#ifdef CONFIG_OPLUS_SM7325_FDT_HANDOFF
+	/* Preserve bootloader mmss_noc bandwidth for continuous splash / fbprintk */
+	return;
+#else
 	struct icc_provider *p;
 	struct icc_node *n;
 	static int count;
@@ -1221,6 +1225,7 @@ void icc_sync_state(struct device *dev)
 	}
 	mutex_unlock(&icc_bw_lock);
 	mutex_unlock(&icc_lock);
+#endif
 }
 EXPORT_SYMBOL_GPL(icc_sync_state);
 

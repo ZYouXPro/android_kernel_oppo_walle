@@ -14,7 +14,11 @@
 #include "android_configfs_uevent.h"
 #include "function/u_serial.h"
 
+#if IS_ENABLED(CONFIG_USB_G_SERIAL)
 extern void martini_gserial_handoff(void);
+#else
+static inline void martini_gserial_handoff(void) {  }
+#endif
 
 static int check_user_usb_string(const char *name,
 		struct usb_gadget_strings *stringtab_dev)
