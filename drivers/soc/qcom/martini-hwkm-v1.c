@@ -3,6 +3,7 @@
 #include <linux/blk-crypto.h>
 #include <linux/iopoll.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 
 #include "martini-hwkm-v1-packets.inc"
 #include "martini-hwkm-v1.h"
@@ -70,7 +71,10 @@ int martini_hwkm_v1_enable(struct martini_hwkm_v1 *ctx)
 		return -EIO;
 	ctx->ready = false;
 	value = readl(ctx->ice + MARTINI_ICE_CONTROL);
-	writel(value | 0x0d807100 | 0x7000, ctx->ice + MARTINI_ICE_CONTROL);
+	if (of_machine_is_compatible("qcom,sm7325"))
+		writel((value | 0x0d807100) & ~0x7000U, ctx->ice + MARTINI_ICE_CONTROL);
+	else
+		writel(value | 0x0d807100 | 0x7000, ctx->ice + MARTINI_ICE_CONTROL);
 	ret = readl_poll_timeout(ctx->ice + MARTINI_ICE_BIST, value,
 				 !(value & MARTINI_ICE_BIST_BUSY), 50, 5000);
 	if (ret)
@@ -84,6 +88,16 @@ int martini_hwkm_v1_enable(struct martini_hwkm_v1 *ctx)
 		qti_hwkm_enable_slave_receive_mode(&ctx->hw);
 		ret = qti_handle_set_tpkey(&ctx->hw, &cmd, &rsp);
 		qti_hwkm_disable_slave_receive_mode(&ctx->hw);
+	}
+	if (!ret && of_machine_is_compatible("qcom,sm7325")) {
+		pr_info("SM7325_HWKM_INIT: ver=%#x ctl=%#x ipcat=%#x tzctl=%#x tzst=%#x b0ctl=%#x mclk=%lu\n",
+			readl(ctx->ice + MARTINI_ICE_VERSION),
+			readl(ctx->ice + MARTINI_ICE_CONTROL),
+			readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_IPCAT_VERSION),
+			readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_CTL),
+			readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_STATUS),
+			readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_BANK0_BANKN_CTL),
+			clk_get_rate(ctx->master_clk));
 	}
 	clk_disable_unprepare(ctx->master_clk);
 	if (ret)
@@ -250,6 +264,31 @@ int martini_hwkm_v1_program(struct martini_hwkm_v1 *ctx, const struct blk_crypto
 	destination = slot * 2 + 10;
 	config = ctx->ice + MARTINI_CFG_BASE + slot * MARTINI_CFG_STRIDE;
 	writel(0, config);
+	if (of_machine_is_compatible("qcom,sm7325")) {
+		u32 ice_ver = readl(ctx->ice + MARTINI_ICE_VERSION);
+		u32 ice_ctl = readl(ctx->ice + MARTINI_ICE_CONTROL);
+		u32 ice_bist = readl(ctx->ice + MARTINI_ICE_BIST);
+		static bool logged;
+
+		if (!logged) {
+			logged = true;
+			pr_err("SM7325_HWKM_PRE1: slot=%u ver=%#x ctl=%#x bist=%#x mclk=%lu\n",
+			       slot, ice_ver, ice_ctl, ice_bist, clk_get_rate(ctx->master_clk));
+			u32 ipcat = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_IPCAT_VERSION);
+			u32 tzctl = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_CTL);
+			u32 tzst = readl_relaxed(ctx->hw.ice_base + QTI_HWKM_ICE_RG_TZ_KM_STATUS);
+			pr_err("SM7325_HWKM_PRE2: ipcat=%#x tzctl=%#x tzst=%#x\n", ipcat, tzctl, tzst);
+			if ((tzctl & 0x3) != 0x3) {
+				struct hwkm_cmd tp = { .op = SET_TPKEY, .set_tpkey.sks = KM_MASTER_TPKEY_SLOT };
+				struct hwkm_rsp tr = {};
+				pr_err("SM7325_HWKM_REINIT: tzctl=%#x -> re-running init+tpkey\n", tzctl);
+				qti_hwkm_ice_init_sequence(&ctx->hw);
+				qti_hwkm_enable_slave_receive_mode(&ctx->hw);
+				qti_handle_set_tpkey(&ctx->hw, &tp, &tr);
+				qti_hwkm_disable_slave_receive_mode(&ctx->hw);
+			}
+		}
+	}
 	ret = martini_hwkm_clear(ctx, destination, true);
 	if (!ret)
 		ret = martini_hwkm_clear(ctx, MARTINI_UNWRAP_SLOT, false);

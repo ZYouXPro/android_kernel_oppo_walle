@@ -642,7 +642,8 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 	case POST_CHANGE:
 		/* check if UFS PHY moved from DISABLED to HIBERN8 */
 		err = ufs_qcom_check_hibern8(hba);
-		ufs_qcom_enable_hw_clk_gating(hba);
+		if (!(host->martini_hwkm && of_machine_is_compatible("qcom,sm7325")))
+			ufs_qcom_enable_hw_clk_gating(hba);
 		if (host->martini_hwkm) {
 			if (err)
 				return err;

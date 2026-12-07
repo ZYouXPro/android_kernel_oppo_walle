@@ -3475,6 +3475,8 @@ static int gcc_sc7280_probe(struct platform_device *pdev)
 
 	/* FORCE_MEM_CORE_ON for ufs phy ice core clocks */
 	qcom_branch_set_force_mem_core(regmap, gcc_ufs_phy_ice_core_clk, true);
+	/* Keep GCC_UFS_PHY_ICE_CORE_CLK SW-enabled (HW_CTL=0) for HWKM v1 slave access */
+	regmap_update_bits(regmap, 0x77064, BIT(1) | BIT(0), BIT(0));
 
 	ret = qcom_cc_register_rcg_dfs(regmap, gcc_dfs_clocks,
 			ARRAY_SIZE(gcc_dfs_clocks));
