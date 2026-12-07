@@ -97,7 +97,8 @@ static void martini_fbdev_test_pattern(struct fb_info *fbi,
 	unsigned int x, y, mid_x = fb->width / 2, mid_y = fb->height / 2;
 	unsigned int pitch = fbi->fix.line_length;
 
-	if (!of_machine_is_compatible("oneplus,martini"))
+	if (!of_machine_is_compatible("oneplus,martini") &&
+	    !of_machine_is_compatible("qcom,sm7325"))
 		return;
 	if (fb->format->format != DRM_FORMAT_XRGB8888 || fb->height == 0 ||
 	    fb->width > pitch / sizeof(u32) || pitch % sizeof(u32) ||
@@ -188,6 +189,10 @@ int msm_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
 	fbi->fix.smem_len = bo->size;
 
 	martini_fbdev_test_pattern(fbi, fb);
+	if (of_machine_is_compatible("qcom,sm7325")) {
+		extern void martini_fb_bind_fbdev(void *vaddr, u32 stride, u32 height);
+		martini_fb_bind_fbdev(fbi->screen_buffer, fbi->fix.line_length, fb->height);
+	}
 
 	DBG("par=%p, %dx%d", fbi->par, fbi->var.xres, fbi->var.yres);
 	DBG("allocated %dx%d fb", fb->width, fb->height);

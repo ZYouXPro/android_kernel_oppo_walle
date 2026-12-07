@@ -16,6 +16,8 @@
 #include <linux/delay.h>
 #include <linux/printk.h>
 #include <linux/reboot.h>
+#include <linux/sched/debug.h>
+#include <linux/sched/signal.h>
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
 #include <linux/timekeeping.h>
@@ -55,6 +57,73 @@ void martini_qseed_branch_line(unsigned int row, char *line, size_t len);
 static const struct font_desc *splash_font;
 static u8 *splash_ram;
 static u8 __iomem *splash_wc;
+static u8 *fbdev_ram;
+static u32 fbdev_stride;
+static u32 fbdev_height;
+static bool drm_owned;
+static DEFINE_RAW_SPINLOCK(comp_lock);
+static u32 comp_ioctl_cnt;
+static u32 comp_ioctl_nr[8];
+static int comp_ioctl_ret[8];
+static u8 comp_ioctl_idx;
+static char comp_open_fail[6][56];
+static int comp_open_ret[6];
+static u8 comp_open_idx;
+static u32 comp_open_cnt;
+
+void martini_fb_bind_fbdev(void *vaddr, u32 stride, u32 height);
+void martini_fb_stop_for_drm(void);
+void martini_composer_ioctl(unsigned int nr, int ret);
+static void martini_composer_open(const char *name, int ret);
+
+void martini_fb_bind_fbdev(void *vaddr, u32 stride, u32 height)
+{
+	if (!vaddr || stride < FB_STRIDE || height < 1200)
+		return;
+	fbdev_stride = stride;
+	fbdev_height = height;
+	smp_wmb();
+	WRITE_ONCE(fbdev_ram, vaddr);
+}
+
+void martini_fb_stop_for_drm(void)
+{
+	WRITE_ONCE(drm_owned, true);
+}
+
+void martini_composer_ioctl(unsigned int nr, int ret)
+{
+	unsigned long flags;
+	u8 slot;
+
+	raw_spin_lock_irqsave(&comp_lock, flags);
+	slot = comp_ioctl_idx & 7;
+	comp_ioctl_nr[slot] = nr;
+	comp_ioctl_ret[slot] = ret;
+	comp_ioctl_idx++;
+	comp_ioctl_cnt++;
+	raw_spin_unlock_irqrestore(&comp_lock, flags);
+}
+
+static void martini_composer_open(const char *name, int ret)
+{
+	unsigned long flags;
+	u8 slot;
+
+	if (ret >= 0 || !name)
+		return;
+	if (strncmp(name, "/dev/", 5) && strncmp(name, "/sys/", 5) &&
+	    strncmp(name, "/vendor/etc/", 12) && strncmp(name, "/odm/", 5) &&
+	    strncmp(name, "/mnt/", 5))
+		return;
+	raw_spin_lock_irqsave(&comp_lock, flags);
+	slot = comp_open_idx % 6;
+	strscpy(comp_open_fail[slot], name, sizeof(comp_open_fail[slot]));
+	comp_open_ret[slot] = ret;
+	comp_open_idx++;
+	comp_open_cnt++;
+	raw_spin_unlock_irqrestore(&comp_lock, flags);
+}
 static u32 scanline[FB_WIDTH];
 static char logbuf[SZ_8K];
 static char text[TEXT_ROWS][TEXT_COLS];
@@ -171,13 +240,19 @@ static void __init track_boot_stage(void)
 
 static void blit_scanline(unsigned int y, unsigned int repeat)
 {
-	for (; repeat; repeat--, y++) {
-		size_t offset = y * FB_STRIDE;
+	u8 *fb = READ_ONCE(fbdev_ram);
 
-		if (splash_ram)
-			memcpy(splash_ram + offset, scanline, sizeof(scanline));
-		else
-			memcpy_toio(splash_wc + offset, scanline, sizeof(scanline));
+	if (fb && READ_ONCE(drm_owned))
+		return;
+	for (; repeat; repeat--, y++) {
+		if (fb) {
+			if (y < 1200)
+				memcpy(fb + (size_t)y * fbdev_stride, scanline, sizeof(scanline));
+		} else if (splash_ram) {
+			memcpy(splash_ram + (size_t)y * FB_STRIDE, scanline, sizeof(scanline));
+		} else {
+			memcpy_toio(splash_wc + (size_t)y * FB_STRIDE, scanline, sizeof(scanline));
+		}
 	}
 }
 
@@ -474,9 +549,58 @@ static void snapshot(const char *stage)
 		martini_qseed_branch_line(3, text[header_rows++], TEXT_COLS);
 	}
 
+	if (READ_ONCE(fbdev_ram) && !READ_ONCE(panicked)) {
+		unsigned long cflags;
+		struct task_struct *t;
+		unsigned long wchan = 0;
+		pid_t cpid = 0;
+		u32 icnt, ocnt;
+		u8 iidx, oidx, k;
+		u32 inr[8];
+		int iret[8], oret[6];
+		char ofail[6][56];
+
+		rcu_read_lock();
+		for_each_process(t) {
+			if (!strncmp(t->comm, "vendor.qti.hard", 15)) {
+				cpid = t->pid;
+				wchan = get_wchan(t);
+				break;
+			}
+		}
+		rcu_read_unlock();
+
+		raw_spin_lock_irqsave(&comp_lock, cflags);
+		icnt = comp_ioctl_cnt; iidx = comp_ioctl_idx;
+		memcpy(inr, comp_ioctl_nr, sizeof(inr));
+		memcpy(iret, comp_ioctl_ret, sizeof(iret));
+		ocnt = comp_open_cnt; oidx = comp_open_idx;
+		memcpy(ofail, comp_open_fail, sizeof(ofail));
+		memcpy(oret, comp_open_ret, sizeof(oret));
+		raw_spin_unlock_irqrestore(&comp_lock, cflags);
+
+		header_rows = 3;
+		scnprintf(text[header_rows++], TEXT_COLS, "COMP pid=%d wchan=%ps", cpid, (void *)wchan);
+		scnprintf(text[header_rows++], TEXT_COLS, "DRM ioctls=%u open_fail=%u", icnt, ocnt);
+		scnprintf(text[header_rows++], TEXT_COLS, "IO0-3: %x:%d %x:%d %x:%d %x:%d",
+			  inr[(iidx + 0) & 7], iret[(iidx + 0) & 7],
+			  inr[(iidx + 1) & 7], iret[(iidx + 1) & 7],
+			  inr[(iidx + 2) & 7], iret[(iidx + 2) & 7],
+			  inr[(iidx + 3) & 7], iret[(iidx + 3) & 7]);
+		scnprintf(text[header_rows++], TEXT_COLS, "IO4-7: %x:%d %x:%d %x:%d %x:%d",
+			  inr[(iidx + 4) & 7], iret[(iidx + 4) & 7],
+			  inr[(iidx + 5) & 7], iret[(iidx + 5) & 7],
+			  inr[(iidx + 6) & 7], iret[(iidx + 6) & 7],
+			  inr[(iidx + 7) & 7], iret[(iidx + 7) & 7]);
+		for (k = 0; k < 6 && k < ocnt; k++) {
+			u8 idx = (oidx - 1 - k + 60) % 6;
+			scnprintf(text[header_rows++], TEXT_COLS, "OPEN(%d) %s", oret[idx], ofail[idx]);
+		}
+	}
+
 	kmsg_dump_get_buffer(&iter, false, logbuf, sizeof(logbuf), &len);
 	end = len;
-	row = TEXT_ROWS;
+	row = READ_ONCE(fbdev_ram) ? 33U : TEXT_ROWS;
 	while (end && row > header_rows) {
 		while (end && logbuf[end - 1] == '\n')
 			end--;
@@ -505,7 +629,7 @@ static DECLARE_DELAYED_WORK(martini_fb_work, martini_fb_refresh);
 
 static void martini_fb_refresh(struct work_struct *work)
 {
-	if (READ_ONCE(panicked))
+	if (READ_ONCE(panicked) || READ_ONCE(drm_owned))
 		return;
 	snapshot("TIMER");
 	schedule_delayed_work(&martini_fb_work, msecs_to_jiffies(REPEAT_MS));

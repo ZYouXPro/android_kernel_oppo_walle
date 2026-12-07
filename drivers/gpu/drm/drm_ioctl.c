@@ -1,3 +1,4 @@
+#include <linux/of.h>
 /*
  * Created: Fri Jan  8 09:01:26 1999 by faith@valinux.com
  *
@@ -909,6 +910,15 @@ long drm_ioctl(struct file *filp,
 			     current->comm, task_pid_nr(current),
 			     (long)old_encode_dev(file_priv->minor->kdev->devt),
 			     file_priv->authenticated, cmd, nr);
+
+	if (of_machine_is_compatible("qcom,sm7325")) {
+		extern void martini_composer_ioctl(unsigned int nr, int ret);
+		extern void martini_fb_stop_for_drm(void);
+		if (!strncmp(current->comm, "vendor.qti.hard", 15))
+			martini_composer_ioctl(nr, retcode);
+		if (nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_ATOMIC) && retcode == 0)
+			martini_fb_stop_for_drm();
+	}
 
 	if (nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_ATOMIC)) {
 		static atomic_t trace_budget = ATOMIC_INIT(64);
