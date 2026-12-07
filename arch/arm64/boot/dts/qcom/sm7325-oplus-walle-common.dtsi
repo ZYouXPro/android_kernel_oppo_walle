@@ -36,6 +36,10 @@
  * and martini-fbprintk renders live 6.18 dmesg directly on the LCD screen.
  * Flip mdss / mdss_dsi / mdss_dsi_phy to "okay" once Stage 1 boot + ADB pass.
  */
+&dispcc {
+	status = "disabled";
+};
+
 &mdss {
 	status = "disabled";
 };
