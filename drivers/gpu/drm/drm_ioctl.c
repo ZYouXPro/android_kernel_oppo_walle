@@ -914,8 +914,7 @@ long drm_ioctl(struct file *filp,
 	if (of_machine_is_compatible("qcom,sm7325")) {
 		extern void martini_composer_ioctl(unsigned int nr, int ret);
 		extern void martini_fb_stop_for_drm(void);
-		if (!strncmp(current->comm, "vendor.qti.hard", 15))
-			martini_composer_ioctl(nr, retcode);
+		martini_composer_ioctl(nr, retcode);
 		if (nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_ATOMIC) && retcode == 0)
 			martini_fb_stop_for_drm();
 	}

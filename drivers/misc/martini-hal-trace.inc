@@ -220,7 +220,7 @@ void martini_hal_km_checkpoint(bool registration, int result)
 
 void martini_hal_open(const char *name, int ret)
 {
-	if (ret < 0 && !strncmp(current->comm, "vendor.qti.hard", 15))
+	if (ret < 0)
 		martini_composer_open(name, ret);
 	struct martini_hal_state *s;
 	unsigned long flags;

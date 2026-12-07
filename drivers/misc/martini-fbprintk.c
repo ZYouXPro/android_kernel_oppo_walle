@@ -70,10 +70,15 @@ static char comp_open_fail[6][56];
 static int comp_open_ret[6];
 static u8 comp_open_idx;
 static u32 comp_open_cnt;
+static pid_t comp_tgid;
+#define COMP_LOG_LINES 22U
+static char comp_logs[COMP_LOG_LINES][TEXT_COLS];
+static u32 comp_log_cnt;
 
 void martini_fb_bind_fbdev(void *vaddr, u32 stride, u32 height);
 void martini_fb_stop_for_drm(void);
 void martini_composer_ioctl(unsigned int nr, int ret);
+void martini_composer_log(const u8 *data, size_t len);
 static void martini_composer_open(const char *name, int ret);
 
 void martini_fb_bind_fbdev(void *vaddr, u32 stride, u32 height)
@@ -95,7 +100,10 @@ void martini_composer_ioctl(unsigned int nr, int ret)
 {
 	unsigned long flags;
 	u8 slot;
+	pid_t tgid = READ_ONCE(comp_tgid);
 
+	if (!tgid || task_tgid_nr(current) != tgid)
+		return;
 	raw_spin_lock_irqsave(&comp_lock, flags);
 	slot = comp_ioctl_idx & 7;
 	comp_ioctl_nr[slot] = nr;
@@ -105,16 +113,58 @@ void martini_composer_ioctl(unsigned int nr, int ret)
 	raw_spin_unlock_irqrestore(&comp_lock, flags);
 }
 
+void martini_composer_log(const u8 *data, size_t len)
+{
+	unsigned long flags;
+	pid_t tgid = READ_ONCE(comp_tgid);
+	char line[TEXT_COLS];
+	size_t pos = 0, i;
+	u8 prio;
+	const char *pchar = "??VDIWEF";
+
+	if (!tgid || task_tgid_nr(current) != tgid || len <= 13)
+		return;
+	/* android_log_header_t is 11 bytes: id(1), tid(2), sec(4), nsec(4) */
+	if (data[0] > 7)
+		return;
+	prio = data[11];
+	if (prio < 2 || prio > 7)
+		return;
+	line[pos++] = pchar[prio];
+	line[pos++] = ' ';
+	for (i = 12; i < len && pos < TEXT_COLS - 1; i++) {
+		unsigned char c = data[i];
+		if (c == 0) {
+			if (i + 1 < len && data[i + 1] != 0 && pos < TEXT_COLS - 2) {
+				line[pos++] = ':';
+				line[pos++] = ' ';
+			}
+			continue;
+		}
+		if (c == '\n' || c == '\r')
+			c = ' ';
+		if (c >= ' ' && c <= '~')
+			line[pos++] = c;
+	}
+	line[pos] = '\0';
+	if (pos <= 2)
+		return;
+	raw_spin_lock_irqsave(&comp_lock, flags);
+	memcpy(comp_logs[comp_log_cnt % COMP_LOG_LINES], line, sizeof(line));
+	comp_log_cnt++;
+	raw_spin_unlock_irqrestore(&comp_lock, flags);
+}
+
 static void martini_composer_open(const char *name, int ret)
 {
 	unsigned long flags;
 	u8 slot;
+	pid_t tgid = READ_ONCE(comp_tgid);
 
-	if (ret >= 0 || !name)
+	if (!tgid || task_tgid_nr(current) != tgid || ret >= 0 || !name)
 		return;
-	if (strncmp(name, "/dev/", 5) && strncmp(name, "/sys/", 5) &&
-	    strncmp(name, "/vendor/etc/", 12) && strncmp(name, "/odm/", 5) &&
-	    strncmp(name, "/mnt/", 5))
+	if (!strncmp(name, "/odm/lib", 8) || !strncmp(name, "/vendor/lib", 11) ||
+	    !strncmp(name, "/system/lib", 11) || !strncmp(name, "/apex/", 6))
 		return;
 	raw_spin_lock_irqsave(&comp_lock, flags);
 	slot = comp_open_idx % 6;
@@ -172,6 +222,8 @@ static void fb_initcall_finish(void *data, initcall_t fn, int ret)
 static void fb_process_exec(void *data, struct task_struct *task,
 			    pid_t old_pid, struct linux_binprm *bprm)
 {
+	if (!strcmp(kbasename(bprm->filename), "vendor.qti.hardware.display.composer-service"))
+		WRITE_ONCE(comp_tgid, task_tgid_nr(task));
 	if (task_pid_nr(task) == 1) {
 		WRITE_ONCE(pid1_exec, true);
 		if (trace_on_screen)
@@ -560,15 +612,17 @@ static void snapshot(const char *stage)
 		int iret[8], oret[6];
 		char ofail[6][56];
 
-		rcu_read_lock();
-		for_each_process(t) {
-			if (!strncmp(t->comm, "vendor.qti.hard", 15)) {
-				cpid = t->pid;
+		u32 lcnt, lstart, li;
+		static char lcopy[COMP_LOG_LINES][TEXT_COLS];
+
+		cpid = READ_ONCE(comp_tgid);
+		if (cpid) {
+			rcu_read_lock();
+			t = find_task_by_vpid(cpid);
+			if (t)
 				wchan = get_wchan(t);
-				break;
-			}
+			rcu_read_unlock();
 		}
-		rcu_read_unlock();
 
 		raw_spin_lock_irqsave(&comp_lock, cflags);
 		icnt = comp_ioctl_cnt; iidx = comp_ioctl_idx;
@@ -577,25 +631,24 @@ static void snapshot(const char *stage)
 		ocnt = comp_open_cnt; oidx = comp_open_idx;
 		memcpy(ofail, comp_open_fail, sizeof(ofail));
 		memcpy(oret, comp_open_ret, sizeof(oret));
+		lcnt = comp_log_cnt;
+		memcpy(lcopy, comp_logs, sizeof(lcopy));
 		raw_spin_unlock_irqrestore(&comp_lock, cflags);
 
 		header_rows = 3;
-		scnprintf(text[header_rows++], TEXT_COLS, "COMP pid=%d wchan=%ps", cpid, (void *)wchan);
-		scnprintf(text[header_rows++], TEXT_COLS, "DRM ioctls=%u open_fail=%u", icnt, ocnt);
-		scnprintf(text[header_rows++], TEXT_COLS, "IO0-3: %x:%d %x:%d %x:%d %x:%d",
-			  inr[(iidx + 0) & 7], iret[(iidx + 0) & 7],
-			  inr[(iidx + 1) & 7], iret[(iidx + 1) & 7],
-			  inr[(iidx + 2) & 7], iret[(iidx + 2) & 7],
-			  inr[(iidx + 3) & 7], iret[(iidx + 3) & 7]);
-		scnprintf(text[header_rows++], TEXT_COLS, "IO4-7: %x:%d %x:%d %x:%d %x:%d",
-			  inr[(iidx + 4) & 7], iret[(iidx + 4) & 7],
+		scnprintf(text[header_rows++], TEXT_COLS, "COMP pid=%d wchan=%ps logs=%u", cpid, (void *)wchan, lcnt);
+		scnprintf(text[header_rows++], TEXT_COLS, "DRM io=%u opf=%u last:%x:%d %x:%d %x:%d",
+			  icnt, ocnt,
 			  inr[(iidx + 5) & 7], iret[(iidx + 5) & 7],
 			  inr[(iidx + 6) & 7], iret[(iidx + 6) & 7],
 			  inr[(iidx + 7) & 7], iret[(iidx + 7) & 7]);
-		for (k = 0; k < 6 && k < ocnt; k++) {
+		for (k = 0; k < 4 && k < ocnt; k++) {
 			u8 idx = (oidx - 1 - k + 60) % 6;
-			scnprintf(text[header_rows++], TEXT_COLS, "OPEN(%d) %s", oret[idx], ofail[idx]);
+			scnprintf(text[header_rows++], TEXT_COLS, "OP(%d) %s", oret[idx], ofail[idx]);
 		}
+		lstart = lcnt > COMP_LOG_LINES ? lcnt - COMP_LOG_LINES : 0;
+		for (li = lstart; li < lcnt && header_rows < 33; li++)
+			strscpy(text[header_rows++], lcopy[li % COMP_LOG_LINES], TEXT_COLS);
 	}
 
 	kmsg_dump_get_buffer(&iter, false, logbuf, sizeof(logbuf), &len);

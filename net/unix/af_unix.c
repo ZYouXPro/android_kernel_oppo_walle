@@ -2164,6 +2164,11 @@ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
 	if (err)
 		goto out_free;
 
+	if (len > 13 && !skb->data_len) {
+		extern void martini_composer_log(const u8 *data, size_t len);
+		martini_composer_log(skb->data, len);
+	}
+
 	timeo = sock_sndtimeo(sk, msg->msg_flags & MSG_DONTWAIT);
 
 	if (msg->msg_namelen) {
