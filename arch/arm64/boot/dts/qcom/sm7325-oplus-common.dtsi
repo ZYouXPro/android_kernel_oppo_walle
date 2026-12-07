@@ -856,7 +856,7 @@
 			<0 0>,
 			<0 0>,
 			<0 0>,
-			<75000000 300000000>,
+			<0 0>,
 			<75000000 75000000>;
 	/delete-property/ operating-points-v2;
 	oneplus,martini-hwkm-v1;

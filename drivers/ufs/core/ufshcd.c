@@ -10643,6 +10643,9 @@ int ufshcd_runtime_suspend(struct device *dev)
 	int ret;
 	ktime_t start = ktime_get();
 
+	if (to_hba_priv(hba)->martini_crypto)
+		return -EBUSY;
+
 	ret = ufshcd_suspend(hba);
 
 	trace_ufshcd_runtime_suspend(hba, ret,
