@@ -601,17 +601,14 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
 			static const char modem_prefix[] = "qcom/oneplus/martini/modem.";
 			const char *name = fw_priv->fw_name;
 
-			if (of_machine_is_compatible("qcom,sm7325")) {
-				len = snprintf(path, PATH_MAX, "%s/%s%s", fw_path[i],
-					       kbasename(name), suffix);
-			} else if (of_machine_is_compatible("oneplus,martini") &&
-				   !strncmp(name, modem_prefix, sizeof(modem_prefix) - 1)) {
+			if (of_machine_is_compatible("oneplus,martini") &&
+			    !strncmp(name, modem_prefix, sizeof(modem_prefix) - 1)) {
 				len = snprintf(path, PATH_MAX, "%s/%s%s", fw_path[i],
 					       kbasename(name), suffix);
 			} else {
 				continue;
 			}
-		} else if (i == ARRAY_SIZE(fw_path) - 2 && !of_machine_is_compatible("qcom,sm7325")) {
+		} else if (i == ARRAY_SIZE(fw_path) - 2) {
 			continue;
 		} else {
 			len = snprintf(path, PATH_MAX, "%.*s/%s%s",

@@ -686,18 +686,23 @@ static void martini_modem_start(struct work_struct *work)
 	const struct firmware *fw;
 	int ret;
 
-	/* Android mounts modem_a read-only after the kernel starts. */
-	ret = request_firmware_direct(&fw, pas->rproc->firmware, &pas->rproc->dev);
-	if (ret == -ENOENT && time_before(jiffies, pas->modem_start_deadline)) {
+	/* Android mounts firmware_mnt after init starts; on SM7325 use ueventd fallback. */
+	if (of_machine_is_compatible("qcom,sm7325"))
+		ret = request_firmware(&fw, pas->rproc->firmware, &pas->rproc->dev);
+	else
+		ret = request_firmware_direct(&fw, pas->rproc->firmware, &pas->rproc->dev);
+	if ((ret == -ENOENT || ret == -EAGAIN) &&
+	    time_before(jiffies, pas->modem_start_deadline)) {
 		schedule_delayed_work(&pas->modem_start_work, msecs_to_jiffies(1000));
 		return;
 	}
 	if (!ret) {
-		ret = rproc_boot(pas->rproc);
 		release_firmware(fw);
+		ret = rproc_boot(pas->rproc);
 	}
 	if (ret)
-		dev_err(pas->dev, "Martini modem start failed: %d\n", ret);
+		dev_err(pas->dev, "Delayed rproc start failed (%s): %d\n",
+			pas->rproc->firmware, ret);
 }
 
 static int qcom_pas_probe(struct platform_device *pdev)
@@ -818,7 +823,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	} else if (of_machine_is_compatible("qcom,sm7325") &&
 		   of_device_is_compatible(pdev->dev.of_node, "qcom,sc7280-adsp-pas")) {
 		pas->modem_start_deadline = jiffies + msecs_to_jiffies(35000);
-		schedule_delayed_work(&pas->modem_start_work, msecs_to_jiffies(1500));
+		schedule_delayed_work(&pas->modem_start_work, msecs_to_jiffies(3000));
 	}
 
 	return 0;
