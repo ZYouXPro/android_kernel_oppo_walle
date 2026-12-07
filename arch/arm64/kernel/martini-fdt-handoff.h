@@ -755,7 +755,7 @@ static int __init sm7325_keep_reservations(void *dst, const void *stock)
 	return 0;
 }
 
-static int __init sm7325_add_hwkm_storage(void *dst, const void *stock)
+static int __init __maybe_unused sm7325_add_hwkm_storage(void *dst, const void *stock)
 {
 	const fdt32_t reg[] = {
 		cpu_to_fdt32(0), cpu_to_fdt32(0x010c0000),
@@ -882,8 +882,7 @@ static int __init martini_prepare_fdt(void *dst, size_t capacity,
 			ret = fdt_setprop(dst, tlmm, "gpio-reserved-ranges",
 					  reserved, sizeof(reserved));
 	}
-	if (!ret)
-		ret = sm7325_add_hwkm_storage(dst, stock);
+	/* UFS + HWKM v1 resources/clocks/freq-table-hz are defined directly in SM7325 DTS */
 	if (!ret)
 		ret = fdt_setprop(dst, 0, "oneplus,martini-ram-probe", NULL, 0);
 	if (!ret) {
