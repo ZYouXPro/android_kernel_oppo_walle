@@ -91,6 +91,7 @@ static int martini_ufs_hwkm_init(struct ufs_qcom_host *host)
 	hba->caps &= ~(UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_CLK_SCALING |
 		       UFSHCD_CAP_AGGR_POWER_COLLAPSE | UFSHCD_CAP_RPM_AUTOSUSPEND);
 	hba->quirks |= UFSHCD_QUIRK_CUSTOM_CRYPTO_PROFILE | UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
+	pm_runtime_forbid(dev);
 	return 0;
 }
 

@@ -463,9 +463,9 @@ static void snapshot(const char *stage)
 		raw_spin_unlock_irqrestore(&probe_lock, flags);
 		header_rows = boot_log_snapshot(header_rows, iter);
 	}
-	if (READ_ONCE(trace_hal))
+	if (READ_ONCE(trace_hal) && !READ_ONCE(panicked))
 		header_rows = fb_hal_snapshot(header_rows);
-	if (READ_ONCE(trace_qseed))
+	if (READ_ONCE(trace_qseed) && !READ_ONCE(panicked))
 		header_rows = fb_qseed_snapshot(header_rows);
 	if (READ_ONCE(trace_branch)) {
 		martini_qseed_branch_line(0, text[header_rows++], TEXT_COLS);

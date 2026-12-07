@@ -252,14 +252,19 @@ static int ufs_qcom_ice_keyslot_program(struct blk_crypto_profile *profile,
 {
 	struct ufs_hba *hba = ufs_hba_from_crypto_profile(profile);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	bool rpm = !hba->pm_op_in_progress;
 	int err;
 
+	if (rpm)
+		pm_runtime_get_sync(hba->dev);
 	ufshcd_hold(hba);
 	if (host->martini_hwkm)
 		err = martini_ufs_hwkm_program(host, key, slot);
 	else
 		err = qcom_ice_program_key(host->ice, slot, key);
 	ufshcd_release(hba);
+	if (rpm)
+		pm_runtime_put_sync(hba->dev);
 	return err;
 }
 
@@ -269,14 +274,19 @@ static int ufs_qcom_ice_keyslot_evict(struct blk_crypto_profile *profile,
 {
 	struct ufs_hba *hba = ufs_hba_from_crypto_profile(profile);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	bool rpm = !hba->pm_op_in_progress;
 	int err;
 
+	if (rpm)
+		pm_runtime_get_sync(hba->dev);
 	ufshcd_hold(hba);
 	if (host->martini_hwkm)
 		err = martini_ufs_hwkm_commit(host, martini_hwkm_v1_evict(host->martini_hwkm, slot));
 	else
 		err = qcom_ice_evict_key(host->ice, slot);
 	ufshcd_release(hba);
+	if (rpm)
+		pm_runtime_put_sync(hba->dev);
 	return err;
 }
 
@@ -286,10 +296,17 @@ static int ufs_qcom_ice_derive_sw_secret(struct blk_crypto_profile *profile,
 {
 	struct ufs_hba *hba = ufs_hba_from_crypto_profile(profile);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	int err;
 
-	if (host->martini_hwkm)
-		return martini_ufs_hwkm_commit(host,
+	if (host->martini_hwkm) {
+		pm_runtime_get_sync(hba->dev);
+		ufshcd_hold(hba);
+		err = martini_ufs_hwkm_commit(host,
 			martini_hwkm_v1_derive(host->martini_hwkm, eph_key, eph_key_size, sw_secret));
+		ufshcd_release(hba);
+		pm_runtime_put_sync(hba->dev);
+		return err;
+	}
 	return qcom_ice_derive_sw_secret(host->ice, eph_key, eph_key_size,
 					 sw_secret);
 }

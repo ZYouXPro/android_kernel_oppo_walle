@@ -213,9 +213,13 @@ int martini_hwkm_v1_evict(struct martini_hwkm_v1 *ctx, unsigned int slot)
 	guard(mutex)(&ctx->lock);
 	if (!martini_hwkm_accessible(ctx))
 		return -EIO;
+	ret = clk_prepare_enable(ctx->master_clk);
+	if (ret)
+		return ret;
 
 	writel(0, ctx->ice + MARTINI_CFG_BASE + slot * MARTINI_CFG_STRIDE);
 	ret = martini_hwkm_clear(ctx, slot * 2 + 10, true);
+	clk_disable_unprepare(ctx->master_clk);
 	return martini_hwkm_result(ctx, ret);
 }
 
@@ -239,6 +243,9 @@ int martini_hwkm_v1_program(struct martini_hwkm_v1 *ctx, const struct blk_crypto
 	guard(mutex)(&ctx->lock);
 	if (!martini_hwkm_accessible(ctx))
 		return -EIO;
+	ret = clk_prepare_enable(ctx->master_clk);
+	if (ret)
+		return ret;
 
 	destination = slot * 2 + 10;
 	config = ctx->ice + MARTINI_CFG_BASE + slot * MARTINI_CFG_STRIDE;
@@ -246,15 +253,20 @@ int martini_hwkm_v1_program(struct martini_hwkm_v1 *ctx, const struct blk_crypto
 	ret = martini_hwkm_clear(ctx, destination, true);
 	if (!ret)
 		ret = martini_hwkm_clear(ctx, MARTINI_UNWRAP_SLOT, false);
-	if (ret)
+	if (ret) {
+		clk_disable_unprepare(ctx->master_clk);
 		return martini_hwkm_result(ctx, ret);
+	}
 
 	ret = martini_hwkm_unwrap(ctx, blob);
 	if (!ret)
 		ret = martini_hwkm_kdf(ctx, destination, true);
-	if (ret < 0)
+	if (ret < 0) {
+		clk_disable_unprepare(ctx->master_clk);
 		return martini_hwkm_result(ctx, ret);
+	}
 	cleanup = martini_hwkm_clear(ctx, MARTINI_UNWRAP_SLOT, false);
+	clk_disable_unprepare(ctx->master_clk);
 	if (ret || cleanup)
 		return martini_hwkm_result(ctx, ret ?: cleanup);
 
@@ -284,18 +296,21 @@ int martini_hwkm_v1_derive(struct martini_hwkm_v1 *ctx, const u8 *blob, size_t s
 		return 0;
 	}
 
+	ret = clk_prepare_enable(ctx->master_clk);
+	if (ret)
+		return ret;
 	ret = martini_hwkm_clear(ctx, MARTINI_UNWRAP_SLOT, false);
 	if (!ret)
 		ret = martini_hwkm_clear(ctx, MARTINI_SECRET_SLOT, false);
 	if (ret)
-		return martini_hwkm_result(ctx, ret);
+		goto out_clk;
 	ret = martini_hwkm_unwrap(ctx, blob);
 	if (!ret)
 		ret = martini_hwkm_kdf(ctx, MARTINI_SECRET_SLOT, false);
 	if (!ret)
 		ret = qti_handle_keyslot_rdwr(&ctx->hw, &cmd, &rsp);
 	if (ret < 0)
-		goto out;
+		goto out_clk;
 	if (!ret && rsp.rdwr.sz != BLK_CRYPTO_SW_SECRET_SIZE)
 		ret = -EIO;
 
@@ -304,7 +319,8 @@ int martini_hwkm_v1_derive(struct martini_hwkm_v1 *ctx, const u8 *blob, size_t s
 	ret = ret ?: (clear_blob ?: clear_secret);
 	if (!ret)
 		memcpy(secret, rsp.rdwr.key, BLK_CRYPTO_SW_SECRET_SIZE);
-out:
+out_clk:
+	clk_disable_unprepare(ctx->master_clk);
 	memzero_explicit(&rsp, sizeof(rsp));
 	return martini_hwkm_result(ctx, ret);
 }
