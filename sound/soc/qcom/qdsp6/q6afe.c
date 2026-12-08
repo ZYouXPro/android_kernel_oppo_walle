@@ -23,11 +23,13 @@
 #include "q6dsp-errno.h"
 #include "q6core.h"
 #include "q6afe.h"
+#include "q6afe-bt-a2dp.h"
 
 /* AFE CMDs */
 #define AFE_PORT_CMD_DEVICE_START	0x000100E5
 #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
+#define AFE_PORT_CMD_SET_PARAM_V3	0x000100FA
 #define AFE_SVC_CMD_SET_PARAM		0x000100f3
 #define AFE_PORT_CMDRSP_GET_PARAM_V2	0x00010106
 #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
@@ -120,6 +122,8 @@
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX      0x400c
 /* SLIMbus Tx port on channel 6. */
 #define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX      0x400d
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX      0x400e
+#define AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX      0x400f
 #define AFE_PORT_ID_PRIMARY_MI2S_RX         0x1000
 #define AFE_PORT_ID_PRIMARY_MI2S_TX         0x1001
 #define AFE_PORT_ID_SECONDARY_MI2S_RX       0x1002
@@ -376,6 +380,8 @@ struct q6afe {
 	struct device *dev;
 	struct q6core_svc_api_info ainfo;
 	struct mutex lock;
+	struct mutex vote_lock;
+	u32 vote_handle[5];
 	struct aprv2_ibasic_rsp_result_t result;
 	wait_queue_head_t wait;
 	struct list_head port_list;
@@ -698,6 +704,10 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				SLIMBUS_5_TX, 0, 1},
 	[SLIMBUS_6_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX,
 				SLIMBUS_6_TX, 0, 1},
+	[SLIMBUS_7_RX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX,
+				SLIMBUS_7_RX, 1, 1},
+	[SLIMBUS_7_TX] = { AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX,
+				SLIMBUS_7_TX, 0, 1},
 	[PRIMARY_MI2S_RX] = { AFE_PORT_ID_PRIMARY_MI2S_RX,
 				PRIMARY_MI2S_RX, 1, 1},
 	[PRIMARY_MI2S_TX] = { AFE_PORT_ID_PRIMARY_MI2S_TX,
@@ -978,7 +988,13 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 				res->opcode, res->status);
 		}
 		switch (res->opcode) {
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
+			afe->result = *res;
+			wake_up(&afe->wait);
+			break;
 		case AFE_PORT_CMD_SET_PARAM_V2:
+		case AFE_PORT_CMD_SET_PARAM_V3:
 		case AFE_PORT_CMD_DEVICE_STOP:
 		case AFE_PORT_CMD_DEVICE_START:
 		case AFE_SVC_CMD_SET_PARAM:
@@ -999,8 +1015,11 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 	}
 		break;
 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+		if (data->payload_size < sizeof(u32) || hdr->token >= ARRAY_SIZE(afe->vote_handle))
+			return -EINVAL;
+		afe->vote_handle[hdr->token] = *(u32 *)data->payload;
 		afe->result.opcode = hdr->opcode;
-		afe->result.status = res->status;
+		afe->result.status = 0;
 		wake_up(&afe->wait);
 		break;
 	default:
@@ -1052,7 +1071,8 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 		goto err;
 	}
 
-	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode),
+	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode ||
+				       (result->opcode == pkt->hdr.opcode && result->status)),
 				 msecs_to_jiffies(TIMEOUT_MS));
 	if (!ret) {
 		ret = -ETIMEDOUT;
@@ -1123,7 +1143,7 @@ static int q6afe_port_set_param(struct q6afe_port *port, void *data,
 			       psize, port->token);
 }
 
-static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
+int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
 				   int param_id, int module_id, int psize)
 {
 	struct afe_port_cmd_set_param_v2 *param;
@@ -1167,6 +1187,76 @@ static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 		       port_id, ret);
+
+	kfree(pkt);
+	return ret;
+}
+
+struct afe_port_cmd_set_param_v3 {
+	u16 port_id;
+	u16 reserved;
+	u32 payload_address_lsw;
+	u32 payload_address_msw;
+	u32 mem_map_handle;
+	u32 payload_size;
+} __packed;
+
+struct afe_port_param_data_v3 {
+	u32 module_id;
+	u16 instance_id;
+	u16 reserved;
+	u32 param_id;
+	u32 param_size;
+} __packed;
+
+int q6afe_port_set_param_v3(struct q6afe_port *port, void *data,
+			    int param_id, int module_id, int psize)
+{
+	struct afe_port_cmd_set_param_v3 *param;
+	struct afe_port_param_data_v3 *pdata;
+	struct q6afe *afe = port->afe;
+	struct apr_pkt *pkt;
+	u16 port_id = port->id;
+	int ret, pkt_size;
+	void *p, *pl;
+
+	pkt_size = APR_HDR_SIZE + sizeof(*param) + sizeof(*pdata) + psize;
+	p = kzalloc(pkt_size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	pkt = p;
+	param = p + APR_HDR_SIZE;
+	pdata = p + APR_HDR_SIZE + sizeof(*param);
+	pl = p + APR_HDR_SIZE + sizeof(*param) + sizeof(*pdata);
+	memcpy(pl, data, psize);
+
+	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					   APR_HDR_LEN(APR_HDR_SIZE),
+					   APR_PKT_VER);
+	pkt->hdr.pkt_size = pkt_size;
+	pkt->hdr.src_port = 0;
+	pkt->hdr.dest_port = 0;
+	pkt->hdr.token = port->token;
+	pkt->hdr.opcode = AFE_PORT_CMD_SET_PARAM_V3;
+
+	param->port_id = port_id;
+	param->reserved = 0;
+	param->payload_address_lsw = 0;
+	param->payload_address_msw = 0;
+	param->mem_map_handle = 0;
+	param->payload_size = sizeof(*pdata) + psize;
+
+	pdata->module_id = module_id;
+	pdata->instance_id = 0;
+	pdata->reserved = 0;
+	pdata->param_id = param_id;
+	pdata->param_size = psize;
+
+	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_SET_PARAM_V3);
+	if (ret)
+		dev_err(afe->dev, "AFE set_param_v3 port 0x%x mod 0x%x param 0x%x failed %d\n",
+			port_id, module_id, param_id, ret);
 
 	kfree(pkt);
 	return ret;
@@ -1313,6 +1403,7 @@ int q6afe_port_stop(struct q6afe_port *port)
 	stop->reserved = 0;
 
 	ret = afe_apr_send_pkt(afe, pkt, port, AFE_PORT_CMD_DEVICE_STOP);
+	q6afe_bt_a2dp_post_stop(port_id);
 	if (ret)
 		dev_err(afe->dev, "AFE close failed %d\n", ret);
 
@@ -1678,6 +1769,9 @@ int q6afe_port_start(struct q6afe_port *port)
 	int pkt_size;
 	void *p;
 
+	if (param_id == AFE_PARAM_ID_SLIMBUS_CONFIG)
+		q6afe_bt_a2dp_pre_start(port_id, &port->port_cfg.slim_cfg.data_format);
+
 	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
 				       AFE_MODULE_AUDIO_DEV_INTERFACE,
 				       sizeof(port->port_cfg));
@@ -1685,6 +1779,15 @@ int q6afe_port_start(struct q6afe_port *port)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
 		return ret;
+	}
+
+	if (param_id == AFE_PARAM_ID_SLIMBUS_CONFIG) {
+		ret = q6afe_bt_a2dp_post_cfg(port, port_id,
+					     port->port_cfg.slim_cfg.sample_rate,
+					     port->port_cfg.slim_cfg.bit_width,
+					     port->port_cfg.slim_cfg.num_channels);
+		if (ret)
+			return ret;
 	}
 
 	if (port->scfg) {
@@ -1770,6 +1873,7 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_4_TX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_TX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_TX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_TX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_0_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_1_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_2_RX:
@@ -1777,6 +1881,7 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_4_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_5_RX:
 	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_6_RX:
+	case AFE_PORT_ID_SLIMBUS_MULTI_CHAN_7_RX:
 		cfg_type = AFE_PARAM_ID_SLIMBUS_CONFIG;
 		break;
 
@@ -1886,6 +1991,11 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	int pkt_size;
 	void *p;
 
+	if (!client_handle || !client_name || hw_block_id >= ARRAY_SIZE(afe->vote_handle))
+		return -EINVAL;
+	if (!q6core_is_adsp_ready())
+		return -EPROBE_DEFER;
+	*client_handle = 0;
 	pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
 	p = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)
@@ -1906,12 +2016,19 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	strscpy(vote_cfg->client_name, client_name,
 			sizeof(vote_cfg->client_name));
 
+	mutex_lock(&afe->vote_lock);
+	afe->vote_handle[hw_block_id] = 0;
 	ret = afe_apr_send_pkt(afe, pkt, NULL,
 			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
 	if (ret)
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
 
 
+	if (!ret)
+		*client_handle = afe->vote_handle[hw_block_id];
+	dev_info(afe->dev, "martini_afe_vote: block=%u handle=%u ret=%d status=%#x\n",
+		 hw_block_id, *client_handle, ret, afe->result.status);
+	mutex_unlock(&afe->vote_lock);
 	kfree(pkt);
 	return ret;
 }
@@ -1929,6 +2046,7 @@ static int q6afe_probe(struct apr_device *adev)
 	q6core_get_svc_api_info(adev->svc_id, &afe->ainfo);
 	afe->apr = adev;
 	mutex_init(&afe->lock);
+	mutex_init(&afe->vote_lock);
 	init_waitqueue_head(&afe->wait);
 	afe->dev = dev;
 	INIT_LIST_HEAD(&afe->port_list);

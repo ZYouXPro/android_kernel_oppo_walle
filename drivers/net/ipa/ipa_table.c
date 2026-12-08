@@ -10,6 +10,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/types.h>
+#include <linux/of.h>
 
 #include "gsi.h"
 #include "gsi_trans.h"
@@ -736,6 +737,16 @@ int ipa_table_init(struct ipa *ipa)
 	if (!virt)
 		return -ENOMEM;
 
+	/* Two banks per IP family plus four DMA pointer slots. */
+#define MARTINI_FILTER_ALLOC_SIZE (4 * 8192 + 32)
+	if (of_machine_is_compatible("oneplus,martini")) {
+		ipa->martini_filter_virt = dma_alloc_coherent(dev,
+				MARTINI_FILTER_ALLOC_SIZE, &ipa->martini_filter_addr, GFP_KERNEL);
+		if (!ipa->martini_filter_virt) {
+			dma_free_coherent(dev, size, virt, addr);
+			return -ENOMEM;
+		}
+	}
 	ipa->table_virt = virt;
 	ipa->table_addr = addr;
 
@@ -769,6 +780,11 @@ void ipa_table_exit(struct ipa *ipa)
 
 	size = IPA_ZERO_RULE_SIZE + (1 + count) * sizeof(__le64);
 
+	if (ipa->martini_filter_virt) {
+		dma_free_coherent(dev, MARTINI_FILTER_ALLOC_SIZE,
+				  ipa->martini_filter_virt, ipa->martini_filter_addr);
+		ipa->martini_filter_virt = NULL;
+	}
 	dma_free_coherent(dev, size, ipa->table_virt, ipa->table_addr);
 	ipa->table_addr = 0;
 	ipa->table_virt = NULL;

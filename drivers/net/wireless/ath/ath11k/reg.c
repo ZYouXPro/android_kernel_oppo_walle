@@ -1,3 +1,4 @@
+#include <linux/of.h>
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 /*
  * Copyright (c) 2018-2019 The Linux Foundation. All rights reserved.
@@ -282,6 +283,24 @@ int ath11k_regd_update(struct ath11k *ar)
 	if (!regd_copy) {
 		ret = -ENOMEM;
 		goto err;
+	}
+
+	if (of_machine_is_compatible("oneplus,martini")) {
+		unsigned int i;
+
+		ath11k_info(ab, "martini_reg_domain: country=%c%c rules=%u\n",
+			    regd_copy->alpha2[0], regd_copy->alpha2[1],
+			    regd_copy->n_reg_rules);
+		for (i = 0; i < regd_copy->n_reg_rules; i++) {
+			const struct ieee80211_reg_rule *rule = &regd_copy->reg_rules[i];
+			const struct ieee80211_freq_range *freq = &rule->freq_range;
+
+			ath11k_info(ab,
+				    "martini_reg_rule: index=%u start=%u end=%u bw=%u flags=%#x eirp=%u\n",
+				    i, freq->start_freq_khz, freq->end_freq_khz,
+				    freq->max_bandwidth_khz, rule->flags,
+				    rule->power_rule.max_eirp);
+		}
 	}
 
 	ret = regulatory_set_wiphy_regd(ar->hw->wiphy, regd_copy);
@@ -731,6 +750,19 @@ ath11k_reg_build_regd(struct ath11k_base *ab,
 				flags |= NL80211_RRF_PSD;
 		} else {
 			break;
+		}
+
+		/* Old Martini firmware advertises 160 MHz for an 80 MHz subrange.
+		 * cfg80211 AUTO_BW combines adjacent rules after validating each one.
+		 */
+		if (of_machine_is_compatible("oneplus,martini") &&
+		    reg_rule->end_freq > reg_rule->start_freq &&
+		    max_bw > reg_rule->end_freq - reg_rule->start_freq) {
+			ath11k_info(ab,
+				    "martini_reg_bandwidth: %u-%u MHz bandwidth %u -> %u MHz\n",
+				    reg_rule->start_freq, reg_rule->end_freq, max_bw,
+				    reg_rule->end_freq - reg_rule->start_freq);
+			max_bw = reg_rule->end_freq - reg_rule->start_freq;
 		}
 
 		flags |= ath11k_map_fw_reg_flags(reg_rule->flags);

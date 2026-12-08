@@ -90,6 +90,7 @@ struct slim_driver {
 				 enum slim_device_status s);
 	struct device_driver		driver;
 	const struct slim_device_id	*id_table;
+	bool		defer_laddr;
 };
 #define to_slim_driver(d) container_of_const(d, struct slim_driver, driver)
 

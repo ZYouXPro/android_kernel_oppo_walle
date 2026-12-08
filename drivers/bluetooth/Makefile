@@ -55,3 +55,4 @@ hci_uart-$(CONFIG_BT_HCIUART_AML)	+= hci_aml.o
 hci_uart-objs				:= $(hci_uart-y)
 
 obj-$(CONFIG_BT_HCIUART_QCA) += sm7325_btpower.o
+obj-y += martini-btpower.o

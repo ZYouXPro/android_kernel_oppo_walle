@@ -950,8 +950,12 @@ static int qcom_slim_calc_coef(struct slim_stream_runtime *rt, int *exp)
 	struct slim_controller *ctrl = rt->dev->ctrl;
 	int coef;
 
-	if (rt->ratem * ctrl->a_framer->superfreq < rt->rate)
-		rt->ratem++;
+	{
+		u32 baser = (rt->num_ports && (rt->ports[0].ch.prrate & 0x8)) ?
+			    11025 : ctrl->a_framer->superfreq; /* martini-slimbus-44k */
+		if (rt->ratem * baser < rt->rate)
+			rt->ratem++;
+	}
 
 	coef = rt->ratem;
 	*exp = 0;
@@ -1328,7 +1332,12 @@ static int qcom_slim_ngd_runtime_resume(struct device *dev)
 static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
 {
 	if (enable) {
-		int ret = qcom_slim_qmi_init(ctrl, false);
+		int ret;
+
+		if (ctrl->state != QCOM_SLIM_NGD_CTRL_DOWN)
+			return 0;
+
+		ret = qcom_slim_qmi_init(ctrl, false);
 
 		if (ret) {
 			dev_err(ctrl->dev, "qmi init fail, ret:%d, state:%d\n",
@@ -1455,7 +1464,7 @@ static void qcom_slim_ngd_up_worker(struct work_struct *work)
 
 	/* Make sure qmi service is up before continuing */
 	if (!wait_for_completion_interruptible_timeout(&ctrl->qmi_up,
-						       msecs_to_jiffies(MSEC_PER_SEC))) {
+						       msecs_to_jiffies(5 * MSEC_PER_SEC))) /* martini-slimbus-guard */ {
 		dev_err(ctrl->dev, "QMI wait timeout\n");
 		return;
 	}

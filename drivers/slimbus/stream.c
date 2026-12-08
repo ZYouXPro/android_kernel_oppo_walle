@@ -243,7 +243,11 @@ int slim_stream_prepare(struct slim_stream_runtime *rt,
 		rt->prot = SLIM_PROTO_ISO;
 	}
 
-	rt->ratem = cfg->rate/ctrl->a_framer->superfreq;
+	/* martini-slimbus-44k: 11.025kHz family uses 11025Hz base rate */
+	if (prrate & 0x8)
+		rt->ratem = cfg->rate / 11025;
+	else
+		rt->ratem = cfg->rate / ctrl->a_framer->superfreq;
 
 	i = 0;
 	for_each_set_bit(port_id, &cfg->port_mask, SLIM_DEVICE_MAX_PORTS) {

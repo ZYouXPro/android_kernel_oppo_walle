@@ -6,6 +6,7 @@
 
 #include <net/sock.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/netlink.h>
 #include <linux/netdevice.h>
 #include "rmnet_config.h"
@@ -16,7 +17,48 @@
 
 /* Local Definitions and Declarations */
 
-static const struct nla_policy rmnet_policy[IFLA_RMNET_MAX + 1] = {
+enum {
+	MARTINI_RMNET_DFC_QOS = __IFLA_RMNET_MAX,
+	MARTINI_RMNET_UL_AGG_PARAMS,
+	MARTINI_RMNET_MAX,
+};
+
+/* Original datarmnet ABI uses bytes, packets, feature bits, nanoseconds. */
+struct martini_rmnet_aggregation {
+	u16 bytes;
+	u8 count;
+	u8 features;
+	u32 time_nsec;
+};
+
+static int martini_rmnet_aggregation(struct net_device *dev,
+				     struct rmnet_port *port, struct nlattr *attr)
+{
+	const struct martini_rmnet_aggregation *request = nla_data(attr);
+	u32 bytes = request->bytes;
+	u32 count = request->count;
+
+	if (!of_machine_is_compatible("oneplus,martini"))
+		return -EOPNOTSUPP;
+	if (request->features || request->time_nsec < 1000000)
+		return -EOPNOTSUPP;
+	/* A zero byte or packet budget disables aggregation in datarmnet. */
+	if (!bytes || !count) {
+		bytes = RMNET_MAX_PACKET_SIZE;
+		count = 1;
+	}
+	if (bytes > RMNET_MAX_PACKET_SIZE)
+		return -EINVAL;
+	rmnet_map_update_ul_agg_config(port, bytes, count,
+				      DIV_ROUND_UP(request->time_nsec, 1000));
+	netdev_info(dev, "martini_rmnet_aggregation: bytes=%u count=%u ns=%u\n",
+		    bytes, count, request->time_nsec);
+	return 0;
+}
+
+static const struct nla_policy rmnet_policy[MARTINI_RMNET_MAX] = {
+	[MARTINI_RMNET_UL_AGG_PARAMS] = NLA_POLICY_EXACT_LEN(sizeof(struct martini_rmnet_aggregation)),
+	[MARTINI_RMNET_DFC_QOS] = { .type = NLA_REJECT },
 	[IFLA_RMNET_MUX_ID]	= { .type = NLA_U16 },
 	[IFLA_RMNET_FLAGS]	= { .len = sizeof(struct ifla_rmnet_flags) },
 };
@@ -143,11 +185,28 @@ static int rmnet_newlink(struct net_device *dev,
 		return -ENODEV;
 	}
 
+	/* Stock netmgr configures the IPA pipes through private ioctls and
+	 * leaves the raw transport administratively down. Mainline starts
+	 * both GSI data channels in ndo_open, so open it before the first mux.
+	 */
+	if (of_machine_is_compatible("oneplus,martini") &&
+	    !strcmp(real_dev->name, "rmnet_ipa0")) {
+		err = dev_open(real_dev, extack);
+		netdev_info(real_dev, "martini_rmnet_transport_open: ret=%d flags=%#x\n",
+			    err, real_dev->flags);
+		if (err)
+			return err;
+		data_format |= RMNET_FLAGS_INGRESS_MAP_CKSUMV5 |
+			       RMNET_FLAGS_EGRESS_MAP_CKSUMV5;
+	}
+
 	ep = kzalloc(sizeof(*ep), GFP_KERNEL);
 	if (!ep)
 		return -ENOMEM;
 
 	mux_id = nla_get_u16(data[IFLA_RMNET_MUX_ID]);
+	pr_info("martini_rmnet_newlink: dev=%s real=%s mux=%u\n",
+		dev->name, real_dev->name, mux_id);
 
 	err = rmnet_register_real_device(real_dev, extack);
 	if (err)
@@ -175,8 +234,16 @@ static int rmnet_newlink(struct net_device *dev,
 		data_format |= flags->flags & flags->mask;
 	}
 
+	/* martini_rmnet_transport_format: keep framing consistent with IPA
+	 * even when stock netmgr supplies its downstream-only flags mask.
+	 */
+	if (of_machine_is_compatible("oneplus,martini") &&
+	    !strcmp(real_dev->name, "rmnet_ipa0"))
+		data_format |= RMNET_FLAGS_INGRESS_MAP_CKSUMV5 |
+			       RMNET_FLAGS_EGRESS_MAP_CKSUMV5;
 	netdev_dbg(dev, "data format [0x%08X]\n", data_format);
 	port->data_format = data_format;
+	pr_info("martini_rmnet_newlink: registered %s flags=%#x\n", dev->name, data_format);
 
 	return 0;
 
@@ -282,6 +349,9 @@ static int rmnet_rtnl_validate(struct nlattr *tb[], struct nlattr *data[],
 {
 	u16 mux_id;
 
+	/* Aggregation-only RTM_NEWLINK updates do not carry a MUX ID. */
+	if (data && data[MARTINI_RMNET_UL_AGG_PARAMS] && !data[IFLA_RMNET_MUX_ID])
+		return 0;
 	if (!data || !data[IFLA_RMNET_MUX_ID]) {
 		NL_SET_ERR_MSG_MOD(extack, "MUX ID not specified");
 		return -EINVAL;
@@ -355,6 +425,9 @@ static int rmnet_changelink(struct net_device *dev, struct nlattr *tb[],
 		}
 	}
 
+	if (data[MARTINI_RMNET_UL_AGG_PARAMS])
+		return martini_rmnet_aggregation(dev, port,
+					 data[MARTINI_RMNET_UL_AGG_PARAMS]);
 	return 0;
 }
 
@@ -399,7 +472,7 @@ nla_put_failure:
 
 struct rtnl_link_ops rmnet_link_ops __read_mostly = {
 	.kind		= "rmnet",
-	.maxtype	= IFLA_RMNET_MAX,
+	.maxtype	= MARTINI_RMNET_MAX - 1,
 	.priv_size	= sizeof(struct rmnet_priv),
 	.setup		= rmnet_vnd_setup,
 	.validate	= rmnet_rtnl_validate,

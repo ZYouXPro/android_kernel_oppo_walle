@@ -3,6 +3,7 @@
  * Copyright (C) 2017 Linaro Ltd.
  */
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/device.h>
 #include <linux/qrtr.h>
@@ -404,8 +405,16 @@ static void qmi_invoke_handler(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 			break;
 	}
 
-	if (!handler->fn)
+	if (!handler->fn) {
+		if (hdr->type == QMI_REQUEST &&
+		    of_machine_is_compatible("oneplus,martini"))
+			pr_warn_ratelimited("martini_qmi_unhandled: node=%u port=%u msg=%#x txn=%u len=%u\n",
+					    sq->sq_node, sq->sq_port,
+					    le16_to_cpu(hdr->msg_id),
+					    le16_to_cpu(hdr->txn_id),
+					    le16_to_cpu(hdr->msg_len));
 		return;
+	}
 
 	dest = kzalloc(handler->decoded_size, GFP_KERNEL);
 	if (!dest)

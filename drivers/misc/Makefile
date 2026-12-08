@@ -80,3 +80,4 @@ obj-$(CONFIG_PKVM_SMC_FILTER)	+= pkvm-smc/
 obj-$(CONFIG_PKVM_IOMMU_TEMPLATE)  += pkvm-iommu-temp/
 
 obj-y += martini-fbprintk.o martini-oplus-manifest.o martini-ice-probe.o
+

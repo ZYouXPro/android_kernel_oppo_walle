@@ -359,7 +359,8 @@ static int pwrseq_qcom_wcn_match(struct pwrseq_device *pwrseq,
 	 */
 	if (ctx->pdata == &pwrseq_qca6490_of_data &&
 	    (of_device_is_compatible(dev_node, "qcom,qca6490") ||
-	     of_device_is_compatible(dev_node, "qcom,qca6490-bt")))
+	     of_device_is_compatible(dev_node, "qcom,qca6490-bt") ||
+	     of_device_is_compatible(dev_node, "qcom,qca6490-btpower")))
 		return PWRSEQ_MATCH_OK;
 
 	if (!of_property_present(dev_node, "vddaon-supply"))

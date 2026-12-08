@@ -1500,6 +1500,13 @@ config SM_VIDEOCC_8250
 	  Say Y if you want to support video devices and functionality such as
 	  video encode and decode.
 
+config SM_CAMCC_8350
+	tristate "SM8350 Camera Clock Controller"
+	select SM_GCC_8350
+	depends on ARM64 || COMPILE_TEST
+	help
+	  Support for the camera clock controller on SM8350/Lahaina devices.
+
 config SM_VIDEOCC_8350
 	tristate "SM8350 Video Clock Controller"
 	depends on ARM64 || COMPILE_TEST

@@ -80,6 +80,9 @@ struct ipa {
 	struct ipa_smp2p *smp2p;
 	struct ipa_power *power;
 
+	dma_addr_t martini_filter_addr;
+	void *martini_filter_virt;
+	u32 martini_filter_bank;
 	dma_addr_t table_addr;
 	__le64 *table_virt;
 	u32 route_count;

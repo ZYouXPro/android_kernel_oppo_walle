@@ -1,0 +1,3 @@
+#ifndef _CAM_COMPAT_618_PROJECT_INFO_H_
+#define _CAM_COMPAT_618_PROJECT_INFO_H_
+#endif

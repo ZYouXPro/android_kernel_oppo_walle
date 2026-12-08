@@ -17,6 +17,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
+#include <linux/pm_wakeup.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
@@ -452,6 +453,11 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 		for (i = 0; i < qcom->num_ports; i++)
 			qcom->ports[i].usb2_speed = dwc3_qcom_read_usb2_speed(qcom, i);
 		dwc3_qcom_enable_interrupts(qcom);
+	} else if (of_machine_is_compatible("oneplus,martini") && wakeup) {
+		/* An unplugged peripheral needs both line edges for reconnect. */
+		for (i = 0; i < qcom->num_ports; i++)
+			qcom->ports[i].usb2_speed = USB_SPEED_UNKNOWN;
+		dwc3_qcom_enable_interrupts(qcom);
 	}
 
 	qcom->is_suspended = true;
@@ -467,7 +473,8 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (!qcom->is_suspended)
 		return 0;
 
-	if (dwc3_qcom_is_host(qcom) && wakeup)
+	if (wakeup && (dwc3_qcom_is_host(qcom) ||
+		       of_machine_is_compatible("oneplus,martini")))
 		dwc3_qcom_disable_interrupts(qcom);
 
 	for (i = 0; i < qcom->num_clocks; i++) {
@@ -519,6 +526,9 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
 	struct dwc3_qcom *qcom = data;
 	struct dwc3	*dwc = platform_get_drvdata(qcom->dwc3);
 
+	if (of_machine_is_compatible("oneplus,martini"))
+		pm_wakeup_event(qcom->dev, 1000);
+
 	/* If pm_suspended then let pm_resume take care of resuming h/w */
 	if (qcom->pm_suspended)
 		return IRQ_HANDLED;
@@ -529,6 +539,8 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
 	 */
 	if (dwc3_qcom_is_host(qcom))
 		pm_runtime_resume(&dwc->xhci->dev);
+	else if (of_machine_is_compatible("oneplus,martini") && dwc)
+		pm_request_resume(dwc->dev);
 
 	return IRQ_HANDLED;
 }
@@ -851,11 +863,14 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ret)
 		goto interconnect_exit;
 
-	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source");
+	wakeup_source = of_property_read_bool(dev->of_node, "wakeup-source") ||
+			of_machine_is_compatible("oneplus,martini");
 	device_init_wakeup(&pdev->dev, wakeup_source);
 	device_init_wakeup(&qcom->dwc3->dev, wakeup_source);
 
 	qcom->is_suspended = false;
+	if (of_machine_is_compatible("oneplus,martini"))
+		dev_info(dev, "Martini USB: peripheral PHY wake enabled\n");
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
 	pm_runtime_forbid(dev);

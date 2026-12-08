@@ -258,4 +258,43 @@ source "drivers/media/dvb-frontends/Kconfig"
 
 endmenu
 
+
+menuconfig SPECTRA_CAMERA
+	bool "Qualcomm Spectra 580 Camera Support (OnePlus 9RT)"
+	depends on MEDIA_SUPPORT && VIDEO_DEV && MEDIA_CONTROLLER
+	help
+	  Qualcomm Spectra 580 camera subsystem ported from vendor 5.4.
+
+if SPECTRA_CAMERA
+
+config SPECTRA_ISP
+	bool "Spectra ISP"
+	default y
+
+config SPECTRA_SENSOR
+	bool "Spectra Sensor"
+	default y
+
+config SPECTRA_ICP
+	bool "Spectra ICP"
+	default y
+
+config SPECTRA_JPEG
+	bool "Spectra JPEG"
+	default y
+
+config SPECTRA_OPLUS
+	bool "Spectra OPLUS extensions"
+	default y
+
+config SPECTRA_CUSTOM
+	bool "Spectra Custom HW"
+	default y
+
+config OPLUS_FEATURE_CAMERA_COMMON
+	bool "OPLUS Camera Common"
+	default y
+
+endif
+
 endif # MEDIA_SUPPORT
