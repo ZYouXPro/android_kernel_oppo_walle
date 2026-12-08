@@ -10,6 +10,8 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/soc/qcom/pdr.h>
@@ -1670,6 +1672,10 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	mutex_unlock(&battmgr->lock);
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
+	if (battmgr->bat_psy)
+		power_supply_changed(battmgr->bat_psy);
+	if (battmgr->usb_psy)
+		power_supply_changed(battmgr->usb_psy);
 	if (battmgr->martini)
 		schedule_delayed_work(&battmgr->martini_snapshot, 3 * HZ);
 }
@@ -1773,9 +1779,12 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		else
 			psy_desc = &sm8350_bat_psy_desc;
 
-		/* ColorOS expects the original SM8350 charger class names. */
+		struct device *psy_dev = dev;
+
+		/* ColorOS expects the original charger class names and sysfs hierarchy. */
 		battmgr->martini = battmgr->variant == QCOM_BATTMGR_SM8350 &&
-				    of_machine_is_compatible("oneplus,martini");
+				    (of_machine_is_compatible("oneplus,martini") ||
+				     of_machine_is_compatible("qcom,sm7325"));
 		if (battmgr->martini) {
 			stock_descs = devm_kmalloc_array(dev, 3, sizeof(*stock_descs),
 							GFP_KERNEL);
@@ -1793,17 +1802,32 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			wls_desc = &stock_descs[2];
 		}
 
-		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
+		if (of_machine_is_compatible("qcom,sm7325") && dev->parent &&
+		    dev->parent->of_node) {
+			struct device_node *bc_np;
+
+			bc_np = of_get_child_by_name(dev->parent->of_node,
+						     "qcom,battery_charger");
+			if (bc_np) {
+				struct platform_device *bc_pdev = of_find_device_by_node(bc_np);
+
+				of_node_put(bc_np);
+				if (bc_pdev)
+					psy_dev = &bc_pdev->dev;
+			}
+		}
+
+		battmgr->bat_psy = devm_power_supply_register(psy_dev, psy_desc, &psy_cfg);
 		if (IS_ERR(battmgr->bat_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
 					     "failed to register battery power supply\n");
 
-		battmgr->usb_psy = devm_power_supply_register(dev, usb_desc, &psy_cfg_supply);
+		battmgr->usb_psy = devm_power_supply_register(psy_dev, usb_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->usb_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->usb_psy),
 					     "failed to register USB power supply\n");
 
-		battmgr->wls_psy = devm_power_supply_register(dev, wls_desc, &psy_cfg_supply);
+		battmgr->wls_psy = devm_power_supply_register(psy_dev, wls_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->wls_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");

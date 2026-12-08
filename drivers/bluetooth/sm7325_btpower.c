@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Qualcomm WCN6750 Bluetooth power controller (/dev/btpower) for SM7325.
+ * Qualcomm WCN6750 Bluetooth power controller (/dev/btpower + rfkill0) for SM7325.
  *
  * Drives BT_EN (GPIO85), SW_CTRL (GPIO86), and WCN6750 regulators with
- * stock Yupik voltage & load votes on BT_CMD_PWR_CTRL ioctls from
- * vendor.qti.bluetooth@1.0-service.
+ * stock Yupik voltage & load votes for vendor.qti.bluetooth@1.0-service.
  */
 
 #include <linux/delay.h>
@@ -16,6 +15,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <linux/rfkill.h>
 #include <linux/uaccess.h>
 
 #define BT_POWER_DISABLE		0
@@ -55,6 +55,7 @@ static const struct wcn6750_vreg_cfg wcn6750_vregs[] = {
 struct sm7325_btpower {
 	struct device *dev;
 	struct miscdevice misc;
+	struct rfkill *rfkill;
 	struct mutex lock;
 	struct gpio_desc *bt_en;
 	struct gpio_desc *sw_ctrl;
@@ -123,9 +124,12 @@ static void sm7325_btpower_disable_vregs(struct sm7325_btpower *bp)
 	bp->vregs_on = false;
 }
 
-static int sm7325_btpower_set(struct sm7325_btpower *bp, int mode)
+static int sm7325_btpower_set_locked(struct sm7325_btpower *bp, int mode)
 {
 	int ret;
+
+	if (bp->pwr_state == mode)
+		return 0;
 
 	if (mode == BT_POWER_ENABLE) {
 		ret = sm7325_btpower_enable_vregs(bp);
@@ -154,8 +158,31 @@ static int sm7325_btpower_set(struct sm7325_btpower *bp, int mode)
 		dev_info(bp->dev, "WCN6750 BT powered OFF\n");
 	}
 
+	bp->pwr_state = mode;
 	return 0;
 }
+
+static int sm7325_btpower_rfkill_set_block(void *data, bool blocked)
+{
+	struct sm7325_btpower *bp = data;
+	int ret;
+
+	mutex_lock(&bp->lock);
+	ret = sm7325_btpower_set_locked(bp, blocked ? BT_POWER_DISABLE : BT_POWER_ENABLE);
+	mutex_unlock(&bp->lock);
+	return ret;
+}
+
+static const struct rfkill_ops sm7325_btpower_rfkill_ops = {
+	.set_block = sm7325_btpower_rfkill_set_block,
+};
+
+static ssize_t extldo_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	return sysfs_emit(buf, "false\n");
+}
+static DEVICE_ATTR_RO(extldo);
 
 static long sm7325_btpower_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
@@ -172,16 +199,9 @@ static long sm7325_btpower_ioctl(struct file *file, unsigned int cmd,
 	case BT_CMD_SET_IPA_TCS_INFO:
 		ret = 0;
 		break;
-	case BT_CMD_PWR_CTRL: {
-		int pwr_ctrl = (int)arg;
-
-		if (bp->pwr_state != pwr_ctrl) {
-			ret = sm7325_btpower_set(bp, pwr_ctrl);
-			if (!ret)
-				bp->pwr_state = pwr_ctrl;
-		}
+	case BT_CMD_PWR_CTRL:
+		ret = sm7325_btpower_set_locked(bp, (int)arg);
 		break;
-	}
 	case BT_CMD_CHIPSET_VERS:
 		bp->soc_id = (u32)arg;
 		dev_info(bp->dev, "BT chipset version: 0x%08x\n", bp->soc_id);
@@ -254,17 +274,39 @@ static int sm7325_btpower_probe(struct platform_device *pdev)
 					     wcn6750_vregs[i].name);
 	}
 
+	ret = device_create_file(dev, &dev_attr_extldo);
+	if (ret)
+		dev_warn(dev, "failed to create extldo sysfs: %d\n", ret);
+
+	bp->rfkill = rfkill_alloc("bt_power", dev, RFKILL_TYPE_BLUETOOTH,
+				  &sm7325_btpower_rfkill_ops, bp);
+	if (!bp->rfkill) {
+		device_remove_file(dev, &dev_attr_extldo);
+		return -ENOMEM;
+	}
+	rfkill_init_sw_state(bp->rfkill, true);
+	ret = rfkill_register(bp->rfkill);
+	if (ret) {
+		rfkill_destroy(bp->rfkill);
+		device_remove_file(dev, &dev_attr_extldo);
+		return dev_err_probe(dev, ret, "failed to register bt rfkill\n");
+	}
+
 	bp->misc.minor = MISC_DYNAMIC_MINOR;
 	bp->misc.name = "btpower";
 	bp->misc.fops = &sm7325_btpower_fops;
 
 	ret = misc_register(&bp->misc);
-	if (ret)
+	if (ret) {
+		rfkill_unregister(bp->rfkill);
+		rfkill_destroy(bp->rfkill);
+		device_remove_file(dev, &dev_attr_extldo);
 		return dev_err_probe(dev, ret, "failed to register /dev/btpower\n");
+	}
 
 	g_btpwr = bp;
 	platform_set_drvdata(pdev, bp);
-	dev_info(dev, "WCN6750 /dev/btpower ready\n");
+	dev_info(dev, "WCN6750 /dev/btpower + rfkill ready\n");
 	return 0;
 }
 
@@ -274,8 +316,14 @@ static void sm7325_btpower_remove(struct platform_device *pdev)
 
 	g_btpwr = NULL;
 	misc_deregister(&bp->misc);
-	if (bp->pwr_state)
-		sm7325_btpower_set(bp, BT_POWER_DISABLE);
+	if (bp->rfkill) {
+		rfkill_unregister(bp->rfkill);
+		rfkill_destroy(bp->rfkill);
+	}
+	device_remove_file(&pdev->dev, &dev_attr_extldo);
+	mutex_lock(&bp->lock);
+	sm7325_btpower_set_locked(bp, BT_POWER_DISABLE);
+	mutex_unlock(&bp->lock);
 }
 
 static const struct of_device_id sm7325_btpower_of_match[] = {
@@ -294,5 +342,5 @@ static struct platform_driver sm7325_btpower_driver = {
 };
 module_platform_driver(sm7325_btpower_driver);
 
-MODULE_DESCRIPTION("Qualcomm WCN6750 /dev/btpower driver for SM7325");
+MODULE_DESCRIPTION("Qualcomm WCN6750 /dev/btpower + rfkill driver for SM7325");
 MODULE_LICENSE("GPL");
