@@ -8,6 +8,8 @@
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
 #include <linux/if_rmnet.h>
+#include <linux/of.h>
+#include <linux/uaccess.h>
 #include <linux/netdevice.h>
 #include <linux/pm_runtime.h>
 #include <linux/skbuff.h>
@@ -212,7 +214,66 @@ void ipa_modem_skb_rx(struct net_device *netdev, struct sk_buff *skb)
 	}
 }
 
+/* Match msm_rmnet.h, 4-byte command plus its 28-byte union. */
+struct martini_rmnet_ioctl {
+	u32 command;
+	union {
+		u32 data;
+		u32 pair[2];
+		char name[IFNAMSIZ];
+		u8 raw[28];
+	} value;
+};
+
+static int martini_ipa_ioctl(struct net_device *netdev, struct ifreq *ifr,
+			    void __user *data, int cmd)
+{
+	struct ipa_priv *priv = netdev_priv(netdev);
+	struct martini_rmnet_ioctl request;
+	int ret = 0;
+
+	if (!of_machine_is_compatible("oneplus,martini"))
+		return -EOPNOTSUPP;
+	/* martini_ipa_rawip: this netdev is permanently ARPHRD_RAWIP. */
+	if (cmd == 0x89f2)
+		return netdev->type == ARPHRD_RAWIP ? 0 : -EINVAL;
+	if (cmd == 0x89f3 || cmd == 0x89f7) {
+		u32 mode = 2; /* RMNET_MODE_LLP_IP */
+
+		return copy_to_user(data, &mode, sizeof(mode)) ? -EFAULT : 0;
+	}
+	if (cmd != 0x89fd)
+		return -EOPNOTSUPP;
+	if (copy_from_user(&request, data, sizeof(request)))
+		return -EFAULT;
+	switch (request.command) {
+	case 0x10: /* GET_EP_PAIR uses hardware pipe IDs, not GSI channels. */
+		request.value.pair[0] = priv->tx->endpoint_id;
+		request.value.pair[1] = priv->rx->endpoint_id;
+		break;
+	case 0x03: /* Original embedded IPA peripheral endpoint ID. */
+		request.value.data = 1;
+		break;
+	case 0x04:
+		strscpy(request.value.name, "rmnet_ipa", sizeof(request.value.name));
+		break;
+	case 0x00:
+		/* This compatibility layer currently implements discovery only. */
+		request.value.data = 0;
+		break;
+	default:
+		ret = -EOPNOTSUPP;
+		break;
+	}
+	if (!ret && copy_to_user(data, &request, sizeof(request)))
+		ret = -EFAULT;
+	netdev_info(netdev, "martini_ipa_ioctl: op=%#x tx=%u rx=%u ret=%d\n",
+		    request.command, priv->tx->endpoint_id, priv->rx->endpoint_id, ret);
+	return ret;
+}
+
 static const struct net_device_ops ipa_modem_ops = {
+	.ndo_siocdevprivate = martini_ipa_ioctl,
 	.ndo_open	= ipa_open,
 	.ndo_stop	= ipa_stop,
 	.ndo_start_xmit	= ipa_start_xmit,
