@@ -129,6 +129,7 @@
 	{ mix_name, "TX_CODEC_DMA_TX_4", "TX_CODEC_DMA_TX_4"},	\
 	{ mix_name, "TX_CODEC_DMA_TX_5", "TX_CODEC_DMA_TX_5"}
 
+	{ mix_name, "TX_CDC_DMA_TX_3", "TX_CODEC_DMA_TX_3"},	\
 #define Q6ROUTING_TX_MIXERS(id)						\
 	SOC_SINGLE_EXT("PRI_MI2S_TX", PRIMARY_MI2S_TX,			\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
@@ -325,6 +326,9 @@
 
 struct session_data {
 	int state;
+	SOC_SINGLE_EXT("TX_CDC_DMA_TX_3", TX_CODEC_DMA_TX_3,		\
+		id, 1, 0, msm_routing_get_audio_mixer,			\
+		msm_routing_put_audio_mixer),				\
 	int port_id;
 	int path_type;
 	int app_type;
