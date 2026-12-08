@@ -175,6 +175,19 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 	}
 
 	ret = gdsc_poll_status(sc, status);
+	if (ret) {
+		u32 v_gdscr = 0, v_cfg = 0, v_top = 0, v_gclk = 0, v_xo = 0, v_ahb = 0;
+		regmap_read(sc->regmap, sc->gdscr, &v_gdscr);
+		regmap_read(sc->regmap, sc->gdscr + 4, &v_cfg);
+		if (sc->gdscr >= 0x7000 && sc->gdscr <= 0xc200) {
+			regmap_read(sc->regmap, 0xc120, &v_top);
+			regmap_read(sc->regmap, 0xc148, &v_gclk);
+			regmap_read(sc->regmap, 0xc130, &v_xo);
+			regmap_read(sc->regmap, 0xc12c, &v_ahb);
+		}
+		pr_err("MARTINI_GDSC_DBG: %s off=0x%x st=%d gdscr=0x%08x cfg=0x%08x top=0x%08x gclk=0x%08x xo=0x%08x ahb=0x%08x\n",
+		       sc->pd.name, sc->gdscr, status, v_gdscr, v_cfg, v_top, v_gclk, v_xo, v_ahb);
+	}
 	WARN(ret, "%s status stuck at 'o%s'", sc->pd.name, status ? "ff" : "n");
 
 	if (!ret && status == GDSC_OFF && sc->rsupply) {
