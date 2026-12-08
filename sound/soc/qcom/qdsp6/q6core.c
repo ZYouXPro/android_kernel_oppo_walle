@@ -22,6 +22,9 @@
 #define AVCS_GET_VERSIONS_RSP   0x00012906
 #define AVCS_CMD_GET_FWK_VERSION	0x001292c
 #define AVCS_CMDRSP_GET_FWK_VERSION	0x001292d
+#define AVCS_CMD_LOAD_MODULES		0x00012989
+#define AVCS_CMD_UNLOAD_MODULES		0x0001298A
+#define AVCS_CMD_RSP_LOAD_MODULES	0x0001298B
 
 struct avcs_svc_info {
 	uint32_t service_id;
@@ -63,6 +66,9 @@ struct q6core {
 	bool get_state_supported;
 	bool get_version_supported;
 	bool is_version_requested;
+	int mod_status;
+	struct avcs_load_unload_modules_payload *mod_rsp;
+	size_t mod_rsp_size;
 };
 
 static struct q6core *g_core;
@@ -91,6 +97,11 @@ static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		case AVCS_CMD_ADSP_EVENT_GET_STATE:
 			if (result->status == ADSP_EUNSUPPORTED)
 				core->get_state_supported = false;
+			core->resp_received = true;
+			break;
+		case AVCS_CMD_LOAD_MODULES:
+		case AVCS_CMD_UNLOAD_MODULES:
+			core->mod_status = result->status ? -EIO : 0;
 			core->resp_received = true;
 			break;
 		}
@@ -134,6 +145,12 @@ static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		core->get_state_supported = true;
 		core->avcs_state = result->opcode;
 
+		core->resp_received = true;
+		break;
+	case AVCS_CMD_RSP_LOAD_MODULES:
+		if (core->mod_rsp && data->payload_size <= core->mod_rsp_size)
+			memcpy(core->mod_rsp, data->payload, data->payload_size);
+		core->mod_status = 0;
 		core->resp_received = true;
 		break;
 	default:
@@ -324,6 +341,71 @@ bool q6core_is_adsp_ready(void)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6core_is_adsp_ready);
+
+struct avcs_load_unload_modules_meminfo {
+	uint32_t data_payload_addr_lsw;
+	uint32_t data_payload_addr_msw;
+	uint32_t mem_map_handle;
+	uint32_t buffer_size;
+} __packed;
+
+int q6core_avcs_load_unload_modules(struct avcs_load_unload_modules_payload *payload,
+				    bool load)
+{
+	struct avcs_load_unload_modules_meminfo *meminfo;
+	struct apr_pkt *pkt;
+	size_t payload_size, pkt_size;
+	void *buf;
+	int rc;
+
+	if (!g_core || !g_core->adev || !payload || !payload->num_modules)
+		return -EINVAL;
+
+	payload_size = sizeof(uint32_t) +
+		       payload->num_modules *
+		       sizeof(struct avcs_load_unload_modules_sec_payload);
+	pkt_size = APR_HDR_SIZE + sizeof(*meminfo) + payload_size;
+
+	buf = kzalloc(pkt_size, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	pkt = buf;
+	meminfo = buf + APR_HDR_SIZE;
+	memcpy(buf + APR_HDR_SIZE + sizeof(*meminfo), payload, payload_size);
+
+	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					   APR_HDR_LEN(APR_HDR_SIZE),
+					   APR_PKT_VER);
+	pkt->hdr.pkt_size = pkt_size;
+	pkt->hdr.opcode = load ? AVCS_CMD_LOAD_MODULES : AVCS_CMD_UNLOAD_MODULES;
+	meminfo->buffer_size = payload_size;
+
+	mutex_lock(&g_core->lock);
+	g_core->resp_received = false;
+	g_core->mod_status = 0;
+	g_core->mod_rsp = load ? payload : NULL;
+	g_core->mod_rsp_size = load ? payload_size : 0;
+
+	rc = apr_send_pkt(g_core->adev, pkt);
+	if (rc < 0)
+		goto out;
+
+	rc = wait_event_timeout(g_core->wait, g_core->resp_received,
+				msecs_to_jiffies(1000));
+	if (!rc) {
+		rc = -ETIMEDOUT;
+		goto out;
+	}
+	rc = g_core->mod_status;
+out:
+	g_core->mod_rsp = NULL;
+	g_core->mod_rsp_size = 0;
+	mutex_unlock(&g_core->lock);
+	kfree(buf);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(q6core_avcs_load_unload_modules);
 
 static int q6core_probe(struct apr_device *adev)
 {

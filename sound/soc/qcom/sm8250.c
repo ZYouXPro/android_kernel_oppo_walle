@@ -12,6 +12,7 @@
 #include <sound/jack.h>
 #include <linux/input-event-codes.h>
 #include "qdsp6/q6afe.h"
+#include "qdsp6/q6afe-bt-a2dp.h"
 #include "common.h"
 #include "usb_offload_utils.h"
 #include "sdw.h"
@@ -62,6 +63,8 @@ static unsigned int martini_tert_mi2s_rx_fmt = 0; /* 0: S16_LE, 1: S24_LE, 2: S2
 static unsigned int martini_tert_mi2s_rx_rate = 0; /* 0: KHZ_48 */
 static unsigned int martini_tx_cdc_dma_tx3_fmt = 0;
 static unsigned int martini_tx_cdc_dma_tx3_rate = 0;
+static unsigned int martini_bt_rate_rx = 48000;
+static unsigned int martini_bt_rate_tx = 16000;
 
 static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				     struct snd_pcm_hw_params *params)
@@ -72,6 +75,20 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct snd_interval *channels = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+
+	if (cpu_dai->id == SLIMBUS_7_RX) {
+		rate->min = rate->max = q6afe_bt_a2dp_is_configured() ?
+			q6afe_bt_a2dp_get_sample_rate(martini_bt_rate_rx) :
+			martini_bt_rate_rx;
+		channels->min = channels->max = 1;
+		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+		return 0;
+	} else if (cpu_dai->id == SLIMBUS_7_TX) {
+		rate->min = rate->max = martini_bt_rate_tx;
+		channels->min = channels->max = 1;
+		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+		return 0;
+	}
 
 	rate->min = rate->max = 48000;
 	if (cpu_dai->id == TX_CODEC_DMA_TX_3)
@@ -155,6 +172,20 @@ static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
 	struct sm8250_snd_data *pdata = snd_soc_card_get_drvdata(rtd->card);
+
+	if (cpu_dai->id == SLIMBUS_7_RX) {
+		const unsigned int rx_ch[1] = { 157 };
+
+		snd_soc_dai_set_channel_map(codec_dai, 0, NULL, 1, rx_ch);
+		snd_soc_dai_set_channel_map(cpu_dai, 0, NULL, 1, rx_ch);
+		return 0;
+	} else if (cpu_dai->id == SLIMBUS_7_TX) {
+		const unsigned int tx_ch[1] = { 159 };
+
+		snd_soc_dai_set_channel_map(codec_dai, 1, tx_ch, 0, NULL);
+		snd_soc_dai_set_channel_map(cpu_dai, 1, tx_ch, 0, NULL);
+		return 0;
+	}
 
 	return qcom_snd_sdw_hw_params(substream, params, &pdata->sruntime[cpu_dai->id]);
 }
@@ -321,6 +352,72 @@ static int martini_tx3_rate_put(struct snd_kcontrol *kcontrol, struct snd_ctl_el
 	return 0;
 }
 
+static const char *const martini_bt_rate_text[] = {
+	"KHZ_8", "KHZ_16", "KHZ_44P1", "KHZ_48", "KHZ_88P2", "KHZ_96"
+};
+static const unsigned int martini_bt_rates[] = {
+	8000, 16000, 44100, 48000, 88200, 96000
+};
+static const struct soc_enum martini_bt_rate_enum =
+	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(martini_bt_rate_text), martini_bt_rate_text);
+
+static unsigned int martini_bt_rate_to_idx(unsigned int rate)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(martini_bt_rates); i++)
+		if (martini_bt_rates[i] == rate)
+			return i;
+	return 3; /* KHZ_48 */
+}
+
+static int martini_bt_rate_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	u->value.enumerated.item[0] = martini_bt_rate_to_idx(martini_bt_rate_rx);
+	return 0;
+}
+
+static int martini_bt_rate_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	unsigned int idx = u->value.enumerated.item[0];
+
+	if (idx < ARRAY_SIZE(martini_bt_rates)) {
+		martini_bt_rate_rx = martini_bt_rates[idx];
+		martini_bt_rate_tx = martini_bt_rates[idx];
+	}
+	return 0;
+}
+
+static int martini_bt_rate_rx_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	u->value.enumerated.item[0] = martini_bt_rate_to_idx(martini_bt_rate_rx);
+	return 0;
+}
+
+static int martini_bt_rate_rx_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	unsigned int idx = u->value.enumerated.item[0];
+
+	if (idx < ARRAY_SIZE(martini_bt_rates))
+		martini_bt_rate_rx = martini_bt_rates[idx];
+	return 0;
+}
+
+static int martini_bt_rate_tx_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	u->value.enumerated.item[0] = martini_bt_rate_to_idx(martini_bt_rate_tx);
+	return 0;
+}
+
+static int martini_bt_rate_tx_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	unsigned int idx = u->value.enumerated.item[0];
+
+	if (idx < ARRAY_SIZE(martini_bt_rates))
+		martini_bt_rate_tx = martini_bt_rates[idx];
+	return 0;
+}
+
 static const struct snd_kcontrol_new martini_extra_controls[] = {
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
@@ -341,7 +438,18 @@ static const struct snd_kcontrol_new martini_extra_controls[] = {
 		     martini_tert_fmt_get, martini_tert_fmt_put),
 	SOC_ENUM_EXT("TERT_MI2S_RX SampleRate", martini_rate_enum,
 		     martini_tert_rate_get, martini_tert_rate_put),
+	SOC_ENUM_EXT("BT SampleRate", martini_bt_rate_enum,
+		     martini_bt_rate_get, martini_bt_rate_put),
+	SOC_ENUM_EXT("BT SampleRate RX", martini_bt_rate_enum,
+		     martini_bt_rate_rx_get, martini_bt_rate_rx_put),
+	SOC_ENUM_EXT("BT SampleRate TX", martini_bt_rate_enum,
+		     martini_bt_rate_tx_get, martini_bt_rate_tx_put),
 };
+
+static int martini_audio_late_probe(struct snd_soc_card *card)
+{
+	return q6afe_bt_a2dp_add_controls(card);
+}
 
 static int sm8250_platform_probe(struct platform_device *pdev)
 {
@@ -369,6 +477,7 @@ static int sm8250_platform_probe(struct platform_device *pdev)
 
 	card->driver_name = of_device_get_match_data(dev);
 	if (of_device_is_compatible(dev->of_node, "oneplus,martini-sndcard")) {
+		card->late_probe = martini_audio_late_probe;
 		card->controls = martini_extra_controls;
 		card->num_controls = ARRAY_SIZE(martini_extra_controls);
 	}
