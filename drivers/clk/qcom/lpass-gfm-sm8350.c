@@ -475,8 +475,12 @@ static int rx_gfm_probe(struct platform_device *pdev)
 		init.num_parents = ARRAY_SIZE(parents);
 		clock->hw.init = &init;
 		ret = devm_clk_hw_register(dev, &clock->hw);
-		if (ret)
-			return ret;
+		if (ret) {
+			/* martini_gfm_probe_retry: DSP service can still be starting. */
+			if (ret == -ETIMEDOUT || ret == -EINVAL || ret == -EAGAIN)
+				ret = -EPROBE_DEFER;
+			return dev_err_probe(dev, ret, "RX GFM output registration failed\n");
+		}
 		gfm->onecell->hws[i] = &clock->hw;
 	}
 	ret = devm_add_action_or_reset(dev, rx_gfm_recovery_stop, gfm->recovery);

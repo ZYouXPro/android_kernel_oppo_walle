@@ -380,6 +380,8 @@ struct q6afe {
 	wait_queue_head_t wait;
 	struct list_head port_list;
 	spinlock_t port_list_lock;
+	struct mutex vote_lock;
+	u32 vote_handle[5];
 };
 
 struct afe_port_cmd_device_start {
@@ -986,6 +988,11 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 			if (port) {
 				port->result = *res;
 				wake_up(&port->wait);
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
+			afe->result = *res;
+			wake_up(&afe->wait);
+			break;
 				kref_put(&port->refcount, q6afe_port_free);
 			} else if (hdr->token == AFE_CLK_TOKEN) {
 				afe->result = *res;
@@ -1000,7 +1007,7 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		break;
 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
 		afe->result.opcode = hdr->opcode;
-		afe->result.status = res->status;
+		afe->result.status = 0;
 		wake_up(&afe->wait);
 		break;
 	default:
@@ -1008,6 +1015,9 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 	}
 
 	return 0;
+		if (data->payload_size < sizeof(u32) || hdr->token >= ARRAY_SIZE(afe->vote_handle))
+			return -EINVAL;
+		afe->vote_handle[hdr->token] = *(u32 *)data->payload;
 }
 
 /**
@@ -1052,7 +1062,8 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 		goto err;
 	}
 
-	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode),
+	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode ||
+				       (result->opcode == pkt->hdr.opcode && result->status)),
 				 msecs_to_jiffies(TIMEOUT_MS));
 	if (!ret) {
 		ret = -ETIMEDOUT;
@@ -1960,3 +1971,16 @@ static struct apr_driver qcom_q6afe_driver = {
 module_apr_driver(qcom_q6afe_driver);
 MODULE_DESCRIPTION("Q6 Audio Front End");
 MODULE_LICENSE("GPL v2");
+	if (!client_handle || !client_name || hw_block_id >= ARRAY_SIZE(afe->vote_handle))
+		return -EINVAL;
+	if (!q6core_is_adsp_ready())
+		return -EPROBE_DEFER;
+	*client_handle = 0;
+	mutex_lock(&afe->vote_lock);
+	afe->vote_handle[hw_block_id] = 0;
+	if (!ret)
+		*client_handle = afe->vote_handle[hw_block_id];
+	dev_info(afe->dev, "martini_afe_vote: block=%u handle=%u ret=%d status=%#x\n",
+		 hw_block_id, *client_handle, ret, afe->result.status);
+	mutex_unlock(&afe->vote_lock);
+	mutex_init(&afe->vote_lock);
