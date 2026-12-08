@@ -17,3 +17,7 @@
 &panel {
 	compatible = "ilitek,ili7807s-oplus21643";
 };
+
+&touchscreen {
+	firmware-name = "tp/21643/FW_NF_ILI7807S_DSJM.img";
+};

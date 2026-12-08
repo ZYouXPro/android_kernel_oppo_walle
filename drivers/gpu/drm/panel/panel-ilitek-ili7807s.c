@@ -7,6 +7,8 @@
  */
 
 #include <linux/delay.h>
+#include <linux/input/ili7807s_tddi.h>
+#include <linux/notifier.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -19,6 +21,21 @@
 #include <drm/drm_panel.h>
 
 #include "martini-panel-oplus-power-status.inc"
+
+
+static BLOCKING_NOTIFIER_HEAD(ili7807s_tddi_notifier_list);
+
+int ili7807s_tddi_register_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&ili7807s_tddi_notifier_list, nb);
+}
+EXPORT_SYMBOL_GPL(ili7807s_tddi_register_notifier);
+
+int ili7807s_tddi_unregister_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&ili7807s_tddi_notifier_list, nb);
+}
+EXPORT_SYMBOL_GPL(ili7807s_tddi_unregister_notifier);
 
 struct ili7807s_desc {
 	const struct drm_display_mode *mode;
@@ -232,6 +249,8 @@ static int ili7807s_prepare(struct drm_panel *panel)
 		mipi_dsi_dcs_write_seq_multi(&post_ctx, 0xff, 0x78, 0x07, 0x00);
 	}
 	martini_oplus_power_status_set(MARTINI_OPLUS_POWER_ON);
+	blocking_notifier_call_chain(&ili7807s_tddi_notifier_list,
+				     ILI7807S_PANEL_PREPARE_DONE, NULL);
 
 	return 0;
 
@@ -249,6 +268,8 @@ err_vddio:
 
 static int ili7807s_unprepare(struct drm_panel *panel)
 {
+	blocking_notifier_call_chain(&ili7807s_tddi_notifier_list,
+				     ILI7807S_PANEL_UNPREPARE, NULL);
 	struct ili7807s_panel *ctx = to_ili7807s(panel);
 
 	martini_oplus_power_status_set(MARTINI_OPLUS_POWER_OFF);

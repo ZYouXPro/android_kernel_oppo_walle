@@ -507,6 +507,14 @@ config TOUCHSCREEN_ILI210X
 	  To compile this driver as a module, choose M here: the
 	  module will be called ili210x.
 
+config TOUCHSCREEN_ILITEK_ILI7807S_SPI
+	tristate "Ilitek ILI7807S SPI TDDI touchscreen"
+	depends on SPI
+	help
+	  Say Y here if you have an Ilitek ILI7807S SPI in-cell TDDI
+	  touchscreen (host-download / no-flash), such as on OPPO K9s
+	  and realme Q3s.
+
 config TOUCHSCREEN_ILITEK
 	tristate "Ilitek I2C 213X/23XX/25XX/Lego Series Touch ICs"
 	depends on I2C

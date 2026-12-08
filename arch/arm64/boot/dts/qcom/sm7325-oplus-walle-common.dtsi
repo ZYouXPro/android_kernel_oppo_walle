@@ -85,3 +85,38 @@
 	vdds-supply = <&vdd_a_dsi_0_0p9>;
 	status = "okay";
 };
+
+&spi13 {
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		compatible = "ilitek,ili7807s";
+		reg = <0>;
+		spi-max-frequency = <9600000>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <81 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 105 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&ts_int_active>, <&ts_reset_active>;
+		pinctrl-names = "default";
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2412>;
+		firmware-name = "tp/21075/FW_NF_ILI7807S_DSJM.img";
+	};
+};
+
+&tlmm {
+	ts_int_active: ts-int-active-state {
+		pins = "gpio81";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+		input-enable;
+	};
+
+	ts_reset_active: ts-reset-active-state {
+		pins = "gpio105";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+};
