@@ -144,11 +144,12 @@ static int sm7325_btpower_set_locked(struct sm7325_btpower *bp, int mode)
 		dev_info(bp->dev, "WCN6750 BT powered ON (sw_ctrl=%d)\n",
 			 bp->sw_ctrl ? gpiod_get_value_cansleep(bp->sw_ctrl) : -1);
 	} else if (mode == BT_POWER_RETENTION) {
-		if (bp->bt_en) {
-			gpiod_set_value_cansleep(bp->bt_en, 0);
-			msleep(100);
-		}
-		dev_info(bp->dev, "WCN6750 BT retention mode\n");
+		/*
+		 * QTI BT HAL enters retention mode immediately after firmware
+		 * download; keep BT_EN asserted and regulators enabled so the
+		 * running WCN6750 firmware stays alive.
+		 */
+		dev_info(bp->dev, "WCN6750 BT retention mode (BT_EN stays high)\n");
 	} else {
 		if (bp->bt_en) {
 			gpiod_set_value_cansleep(bp->bt_en, 0);

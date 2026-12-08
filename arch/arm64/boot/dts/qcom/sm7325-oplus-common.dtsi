@@ -640,6 +640,7 @@
 };
 
 &gpu {
+	qcom,gpu-model = "Adreno642Lv1";
 	qcom,bus-table-cnoc = <0>, <100>;
 	status = "okay";
 };
