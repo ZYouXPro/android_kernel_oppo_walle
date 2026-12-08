@@ -532,7 +532,8 @@ void __exit pstore_exit_fs(void)
  * tail of the newest dmesg records into the normal kernel log so the next
  * working kernel can return them over the existing USB printk channel.
  */
-#define MARTINI_PSTORE_DUMP_LIMIT (1024U * 1024U)
+/* MARTINI_PSTORE_CONSOLE_V2 */
+#define MARTINI_PSTORE_DUMP_LIMIT (64U * 1024U)
 #define MARTINI_PSTORE_MAX_RECORDS 16
 
 static int __init martini_pstore_dump_last_boot(void)
@@ -548,15 +549,15 @@ static int __init martini_pstore_dump_last_boot(void)
 		pr_info("MARTINI_PSTORE: no backend registered\n");
 		return 0;
 	}
-	if (IS_ERR(checkpoint)) {
-		pr_info("MARTINI_PSTORE_CHECKPOINT: map failed %ld\n",
-			PTR_ERR(checkpoint));
+	if (!checkpoint) {
+		pr_info("MARTINI_PSTORE_CHECKPOINT: map failed\n");
 		return 0;
 	}
 	first = readq(checkpoint);
 	fdt = readq(checkpoint + 8);
 	pr_info("MARTINI_PSTORE_CHECKPOINT: first=%#llx fdt=%#llx\n",
 		first, fdt);
+	iounmap(checkpoint);
 	if (!psinfo->open || !psinfo->read) {
 		pr_info("MARTINI_PSTORE: backend %s has no read callbacks\n",
 			psinfo->name ?: "unknown");
@@ -585,7 +586,8 @@ static int __init martini_pstore_dump_last_boot(void)
 			record.type, record.id, size, record.compressed,
 			record.reason);
 		if (record.compressed || !record.buf ||
-		    record.type != PSTORE_TYPE_DMESG) {
+		    (record.type != PSTORE_TYPE_DMESG &&
+		     record.type != PSTORE_TYPE_CONSOLE)) {
 			kvfree(record.buf);
 			continue;
 		}
@@ -618,7 +620,6 @@ static int __init martini_pstore_dump_last_boot(void)
 
 	if (psinfo->close)
 		psinfo->close(psinfo);
-	iounmap(checkpoint);
 	pr_info("MARTINI_PSTORE: dump complete records=%u\n",
 		record_count - 1);
 	return 0;
