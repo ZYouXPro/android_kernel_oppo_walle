@@ -1698,8 +1698,35 @@ static const struct uart_ops qcom_geni_console_pops = {
 	.pm = qcom_geni_serial_pm,
 };
 
+#define MARTINI_TIOCPMGET		0x544D
+#define MARTINI_TIOCPMPUT		0x544E
+#define MARTINI_TIOCPMACT		0x544F
+#define MARTINI_MSM_GENI_TIOCFAULT	0x54EC
+#define MARTINI_MSM_GENI_TIOCPMGET	0x54ED
+#define MARTINI_MSM_GENI_TIOCPMPUT	0x54EE
+#define MARTINI_MSM_GENI_TIOCPMACT	0x54EF
+
+static int qcom_geni_serial_ioctl(struct uart_port *uport,
+				  unsigned int cmd, unsigned long arg)
+{
+	switch (cmd) {
+	case MARTINI_TIOCPMGET:
+	case MARTINI_MSM_GENI_TIOCPMGET:
+	case MARTINI_TIOCPMPUT:
+	case MARTINI_MSM_GENI_TIOCPMPUT:
+	case MARTINI_MSM_GENI_TIOCFAULT:
+		return 0;
+	case MARTINI_TIOCPMACT:
+	case MARTINI_MSM_GENI_TIOCPMACT:
+		return 1;
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
+
 static const struct uart_ops qcom_geni_uart_pops = {
 	.tx_empty = qcom_geni_serial_tx_empty,
+	.ioctl = qcom_geni_serial_ioctl,
 	.stop_tx = qcom_geni_serial_stop_tx_dma,
 	.start_tx = qcom_geni_serial_start_tx_dma,
 	.start_rx = qcom_geni_serial_start_rx_dma,
