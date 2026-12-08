@@ -879,4 +879,4 @@ obj-y += martini-pm8350b-sdw.o
 
 obj-y += tfa98xx-v6/
 
-obj-y += btfm-slim-martini.o
+obj-$(CONFIG_SLIMBUS) += btfm-slim-martini.o
