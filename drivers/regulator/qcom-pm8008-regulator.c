@@ -54,7 +54,7 @@ static const struct pm8008_regulator_data pm8008_reg_data[] = {
 	{ "ldo2", "vdd-l1-l2", 0x4100, 225000, nldo_ranges, },
 	{ "ldo3", "vdd-l3-l4", 0x4200, 300000, pldo_ranges, },
 	{ "ldo4", "vdd-l3-l4", 0x4300, 300000, pldo_ranges, },
-	{ "ldo5", "vdd-l5",    0x4400, 200000, pldo_ranges, },
+	{ "ldo5", "vdd-l5",    0x4400, 100000, pldo_ranges, },
 	{ "ldo6", "vdd-l6",    0x4500, 200000, pldo_ranges, },
 	{ "ldo7", "vdd-l7",    0x4600, 200000, pldo_ranges, },
 };
