@@ -1037,6 +1037,7 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	bool martini_frame_armed = false;
 
 	/*
 	 * If no mixers has been allocated in dpu_crtc_atomic_check(),
@@ -1070,6 +1071,14 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 		dpu_vbif_clear_errors(dpu_kms);
 
+		if (of_machine_is_compatible("oneplus,martini")) {
+			/* Completion work may run as soon as CTL_START reaches hardware. */
+			reinit_completion(&dpu_crtc->frame_done_comp);
+			atomic_inc(&dpu_crtc->frame_pending);
+			dpu_crtc->play_count++;
+			martini_frame_armed = true;
+		}
+
 		drm_for_each_encoder_mask(encoder, crtc->dev,
 				crtc->state->encoder_mask) {
 			dpu_encoder_kickoff(encoder);
@@ -1077,15 +1086,17 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 		}
 	}
 
-	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
-		/* acquire bandwidth and other resources */
-		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
-	} else
-		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
+	if (!martini_frame_armed) {
+		if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
+			/* acquire bandwidth and other resources */
+			DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
+		} else
+			DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
 
-	dpu_crtc->play_count++;
+		dpu_crtc->play_count++;
 
-	reinit_completion(&dpu_crtc->frame_done_comp);
+		reinit_completion(&dpu_crtc->frame_done_comp);
+	}
 
 end:
 	DPU_ATRACE_END("crtc_commit");
