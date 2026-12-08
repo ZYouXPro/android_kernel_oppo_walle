@@ -119,6 +119,12 @@ int qcom_snd_parse_of(struct snd_soc_card *card)
 		}
 
 		link->id = args.args[0];
+		{
+			u32 martini_pcm_id;
+
+			if (!of_property_read_u32(np, "martini,pcm-id", &martini_pcm_id))
+				link->id = martini_pcm_id;
+		}
 
 		if (platform) {
 			link->platforms->of_node = of_parse_phandle(platform,
