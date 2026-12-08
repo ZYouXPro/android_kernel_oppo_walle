@@ -436,7 +436,8 @@ static int qcom_geni_serial_poll_init(struct uart_port *uport)
 	}
 
 	if (!qcom_geni_serial_secondary_active(uport))
-		geni_se_setup_s_cmd(&port->se, UART_START_READ, 0);
+		geni_se_setup_s_cmd(&port->se, UART_START_READ,
+			    uart_console(uport) ? 0 : UART_PARAM_RFR_OPEN);
 
 	return 0;
 }
@@ -774,7 +775,27 @@ static void qcom_geni_serial_handle_rx_fifo(struct uart_port *uport, bool drop)
 		total_bytes += last_word_byte_cnt;
 	else
 		total_bytes += BYTES_PER_FIFO_WORD;
-	handle_rx_console(uport, total_bytes, drop);
+	if (uart_console(uport)) {
+		handle_rx_console(uport, total_bytes, drop);
+	} else {
+		struct tty_port *tport = &uport->state->port;
+		u32 i;
+		unsigned char buf[sizeof(u32)];
+
+		for (i = 0; i < total_bytes; ) {
+			int chunk = min_t(int, total_bytes - i, BYTES_PER_FIFO_WORD);
+
+			ioread32_rep(uport->membase + SE_GENI_RX_FIFOn, buf, 1);
+			i += chunk;
+			if (!drop) {
+				int pushed = tty_insert_flip_string(tport, buf, chunk);
+
+				uport->icount.rx += pushed;
+			}
+		}
+		if (!drop)
+			tty_flip_buffer_push(tport);
+	}
 }
 
 static void qcom_geni_serial_stop_rx_fifo(struct uart_port *uport)
@@ -1218,7 +1239,12 @@ static int qcom_geni_serial_port_setup(struct uart_port *uport)
 	geni_se_config_packing(&port->se, BITS_PER_BYTE, BYTES_PER_FIFO_WORD,
 			       false, true, true);
 	geni_se_init(&port->se, UART_RX_WM, port->rx_fifo_depth - 2);
-	geni_se_select_mode(&port->se, port->dev_data->mode);
+	if (!uart_console(uport) && of_machine_is_compatible("qcom,sm7325")) {
+		writel(0x431c, uport->membase + 0x240);
+		geni_se_select_mode(&port->se, GENI_SE_FIFO);
+	} else {
+		geni_se_select_mode(&port->se, port->dev_data->mode);
+	}
 	port->setup = true;
 
 	return 0;
@@ -1745,6 +1771,25 @@ static const struct uart_ops qcom_geni_uart_pops = {
 	.pm = qcom_geni_serial_pm,
 };
 
+static const struct uart_ops qcom_geni_uart_fifo_pops = {
+	.tx_empty = qcom_geni_serial_tx_empty,
+	.ioctl = qcom_geni_serial_ioctl,
+	.stop_tx = qcom_geni_serial_stop_tx_fifo,
+	.start_tx = qcom_geni_serial_start_tx_fifo,
+	.start_rx = qcom_geni_serial_start_rx_fifo,
+	.stop_rx = qcom_geni_serial_stop_rx_fifo,
+	.flush_buffer = qcom_geni_serial_flush_buffer,
+	.set_termios = qcom_geni_serial_set_termios,
+	.startup = qcom_geni_serial_startup,
+	.request_port = qcom_geni_serial_request_port,
+	.config_port = qcom_geni_serial_config_port,
+	.shutdown = qcom_geni_serial_shutdown,
+	.type = qcom_geni_serial_get_type,
+	.set_mctrl = qcom_geni_serial_set_mctrl,
+	.get_mctrl = qcom_geni_serial_get_mctrl,
+	.pm = qcom_geni_serial_pm,
+};
+
 static int qcom_geni_serial_probe(struct platform_device *pdev)
 {
 	int ret = 0;
@@ -1783,6 +1828,8 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 
 	uport->dev = &pdev->dev;
 	port->dev_data = data;
+	if (!data->console && of_machine_is_compatible("qcom,sm7325"))
+		uport->ops = &qcom_geni_uart_fifo_pops;
 	port->se.dev = &pdev->dev;
 	port->se.wrapper = dev_get_drvdata(pdev->dev.parent);
 

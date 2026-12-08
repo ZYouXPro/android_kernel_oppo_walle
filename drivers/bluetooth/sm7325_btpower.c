@@ -221,12 +221,16 @@ static long sm7325_btpower_ioctl(struct file *file, unsigned int cmd,
 		}
 		break;
 	case BT_CMD_GETVAL_POWER_SRCS: {
-		int status[BTPOWER_SRC_ARRAY_LEN] = { 0 };
+		int status[BTPOWER_SRC_ARRAY_LEN];
+		int k, en = bp->bt_en ? gpiod_get_value_cansleep(bp->bt_en) : -2;
+		int sw = bp->sw_ctrl ? gpiod_get_value_cansleep(bp->sw_ctrl) : -2;
 
-		if (bp->bt_en)
-			status[0] = gpiod_get_value_cansleep(bp->bt_en);
-		if (bp->sw_ctrl)
-			status[1] = gpiod_get_value_cansleep(bp->sw_ctrl);
+		for (k = 0; k < BTPOWER_SRC_ARRAY_LEN; k++)
+			status[k] = -2;
+		status[0] = en;
+		status[1] = sw;
+		status[14] = en;
+		status[15] = sw;
 		if (copy_to_user((void __user *)arg, status, sizeof(status)))
 			ret = -EFAULT;
 		break;
