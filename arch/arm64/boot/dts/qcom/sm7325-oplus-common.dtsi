@@ -960,3 +960,21 @@
 &wifi {
 	status = "okay";
 };
+
+&qup_uart7_cts {
+	bias-bus-hold;
+};
+
+&qup_uart7_rts {
+	drive-strength = <2>;
+	bias-disable;
+};
+
+&qup_uart7_tx {
+	drive-strength = <2>;
+	bias-disable;
+};
+
+&qup_uart7_rx {
+	bias-pull-up;
+};

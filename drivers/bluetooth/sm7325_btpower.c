@@ -2,8 +2,9 @@
 /*
  * Qualcomm WCN6750 Bluetooth power controller (/dev/btpower) for SM7325.
  *
- * Drives BT_EN (GPIO85), SW_CTRL (GPIO86), and WCN6750 regulators on
- * BT_CMD_PWR_CTRL ioctls from vendor.qti.bluetooth@1.0-service.
+ * Drives BT_EN (GPIO85), SW_CTRL (GPIO86), and WCN6750 regulators with
+ * stock Yupik voltage & load votes on BT_CMD_PWR_CTRL ioctls from
+ * vendor.qti.bluetooth@1.0-service.
  */
 
 #include <linux/delay.h>
@@ -17,6 +18,10 @@
 #include <linux/regulator/consumer.h>
 #include <linux/uaccess.h>
 
+#define BT_POWER_DISABLE		0
+#define BT_POWER_ENABLE			1
+#define BT_POWER_RETENTION		2
+
 #define BT_CMD_SLIM_TEST		0xbfac
 #define BT_CMD_PWR_CTRL			0xbfad
 #define BT_CMD_CHIPSET_VERS		0xbfae
@@ -28,16 +33,23 @@
 #define BTPOWER_MAX_PROP_SIZE		32
 #define BTPOWER_SRC_ARRAY_LEN		32
 
-static const char * const wcn6750_vreg_names[] = {
-	"vddio",
-	"vddaon",
-	"vddbtcxmx",
-	"vddrfacmn",
-	"vddrfa0p8",
-	"vddrfa1p7",
-	"vddrfa1p2",
-	"vddrfa2p2",
-	"vddasd",
+struct wcn6750_vreg_cfg {
+	const char *name;
+	int min_uv;
+	int max_uv;
+	int load_ua;
+};
+
+static const struct wcn6750_vreg_cfg wcn6750_vregs[] = {
+	{ "vddio",     1800000, 2000000,    5000 },
+	{ "vddaon",     824000, 1120000,   26000 },
+	{ "vddbtcxmx",  824000, 1120000,  126000 },
+	{ "vddrfacmn",  824000, 1120000,   12500 },
+	{ "vddrfa0p8",  824000, 1120000,  102000 },
+	{ "vddrfa1p7", 1872000, 2040000,  302000 },
+	{ "vddrfa1p2", 1256000, 1500000,  257000 },
+	{ "vddrfa2p2", 2200000, 2210000, 1700000 },
+	{ "vddasd",    2800000, 3544000,     200 },
 };
 
 struct sm7325_btpower {
@@ -46,7 +58,7 @@ struct sm7325_btpower {
 	struct mutex lock;
 	struct gpio_desc *bt_en;
 	struct gpio_desc *sw_ctrl;
-	struct regulator_bulk_data vregs[ARRAY_SIZE(wcn6750_vreg_names)];
+	struct regulator *vregs[ARRAY_SIZE(wcn6750_vregs)];
 	int pwr_state;
 	u32 soc_id;
 	bool vregs_on;
@@ -54,19 +66,71 @@ struct sm7325_btpower {
 
 static struct sm7325_btpower *g_btpwr;
 
-static int sm7325_btpower_set(struct sm7325_btpower *bp, int on)
+static int sm7325_btpower_enable_vregs(struct sm7325_btpower *bp)
 {
-	int ret = 0;
+	int i, ret;
 
-	if (on == 1) {
-		if (!bp->vregs_on) {
-			ret = regulator_bulk_enable(ARRAY_SIZE(bp->vregs), bp->vregs);
-			if (ret) {
-				dev_err(bp->dev, "regulator_bulk_enable failed: %d\n", ret);
-				return ret;
-			}
-			bp->vregs_on = true;
+	if (bp->vregs_on)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(wcn6750_vregs); i++) {
+		const struct wcn6750_vreg_cfg *cfg = &wcn6750_vregs[i];
+		struct regulator *reg = bp->vregs[i];
+
+		ret = regulator_set_voltage(reg, cfg->min_uv, cfg->max_uv);
+		if (ret) {
+			dev_err(bp->dev, "%s set_voltage(%d,%d) failed: %d\n",
+				cfg->name, cfg->min_uv, cfg->max_uv, ret);
+			goto err_unwind;
 		}
+		if (cfg->load_ua) {
+			ret = regulator_set_load(reg, cfg->load_ua);
+			if (ret)
+				dev_warn(bp->dev, "%s set_load(%d) failed: %d\n",
+					 cfg->name, cfg->load_ua, ret);
+		}
+		ret = regulator_enable(reg);
+		if (ret) {
+			dev_err(bp->dev, "%s enable failed: %d\n", cfg->name, ret);
+			goto err_unwind;
+		}
+	}
+
+	bp->vregs_on = true;
+	return 0;
+
+err_unwind:
+	while (--i >= 0) {
+		regulator_disable(bp->vregs[i]);
+		regulator_set_load(bp->vregs[i], 0);
+		regulator_set_voltage(bp->vregs[i], 0, INT_MAX);
+	}
+	return ret;
+}
+
+static void sm7325_btpower_disable_vregs(struct sm7325_btpower *bp)
+{
+	int i;
+
+	if (!bp->vregs_on)
+		return;
+
+	for (i = ARRAY_SIZE(wcn6750_vregs) - 1; i >= 0; i--) {
+		regulator_disable(bp->vregs[i]);
+		regulator_set_load(bp->vregs[i], 0);
+		regulator_set_voltage(bp->vregs[i], 0, INT_MAX);
+	}
+	bp->vregs_on = false;
+}
+
+static int sm7325_btpower_set(struct sm7325_btpower *bp, int mode)
+{
+	int ret;
+
+	if (mode == BT_POWER_ENABLE) {
+		ret = sm7325_btpower_enable_vregs(bp);
+		if (ret)
+			return ret;
 		if (bp->bt_en) {
 			gpiod_set_value_cansleep(bp->bt_en, 0);
 			msleep(50);
@@ -75,15 +139,18 @@ static int sm7325_btpower_set(struct sm7325_btpower *bp, int on)
 		}
 		dev_info(bp->dev, "WCN6750 BT powered ON (sw_ctrl=%d)\n",
 			 bp->sw_ctrl ? gpiod_get_value_cansleep(bp->sw_ctrl) : -1);
+	} else if (mode == BT_POWER_RETENTION) {
+		if (bp->bt_en) {
+			gpiod_set_value_cansleep(bp->bt_en, 0);
+			msleep(100);
+		}
+		dev_info(bp->dev, "WCN6750 BT retention mode\n");
 	} else {
 		if (bp->bt_en) {
 			gpiod_set_value_cansleep(bp->bt_en, 0);
 			msleep(100);
 		}
-		if (bp->vregs_on) {
-			regulator_bulk_disable(ARRAY_SIZE(bp->vregs), bp->vregs);
-			bp->vregs_on = false;
-		}
+		sm7325_btpower_disable_vregs(bp);
 		dev_info(bp->dev, "WCN6750 BT powered OFF\n");
 	}
 
@@ -179,12 +246,13 @@ static int sm7325_btpower_probe(struct platform_device *pdev)
 	if (IS_ERR(bp->sw_ctrl))
 		return dev_err_probe(dev, PTR_ERR(bp->sw_ctrl), "failed to get swctrl gpio\n");
 
-	for (i = 0; i < ARRAY_SIZE(wcn6750_vreg_names); i++)
-		bp->vregs[i].supply = wcn6750_vreg_names[i];
-
-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(bp->vregs), bp->vregs);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to get WCN6750 BT regulators\n");
+	for (i = 0; i < ARRAY_SIZE(wcn6750_vregs); i++) {
+		bp->vregs[i] = devm_regulator_get(dev, wcn6750_vregs[i].name);
+		if (IS_ERR(bp->vregs[i]))
+			return dev_err_probe(dev, PTR_ERR(bp->vregs[i]),
+					     "failed to get %s regulator\n",
+					     wcn6750_vregs[i].name);
+	}
 
 	bp->misc.minor = MISC_DYNAMIC_MINOR;
 	bp->misc.name = "btpower";
@@ -207,7 +275,7 @@ static void sm7325_btpower_remove(struct platform_device *pdev)
 	g_btpwr = NULL;
 	misc_deregister(&bp->misc);
 	if (bp->pwr_state)
-		sm7325_btpower_set(bp, 0);
+		sm7325_btpower_set(bp, BT_POWER_DISABLE);
 }
 
 static const struct of_device_id sm7325_btpower_of_match[] = {
