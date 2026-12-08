@@ -42,12 +42,12 @@ struct wcn6750_vreg_cfg {
 
 static const struct wcn6750_vreg_cfg wcn6750_vregs[] = {
 	{ "vddio",     1800000, 2000000,    5000 },
-	{ "vddaon",     824000, 1120000,   26000 },
-	{ "vddbtcxmx",  824000, 1120000,  126000 },
-	{ "vddrfacmn",  824000, 1120000,   12500 },
-	{ "vddrfa0p8",  824000, 1120000,  102000 },
+	{ "vddaon",     952000, 1120000,   26000 },
+	{ "vddbtcxmx",  952000, 1120000,  126000 },
+	{ "vddrfacmn",  952000, 1120000,   12500 },
+	{ "vddrfa0p8",  952000, 1120000,  102000 },
 	{ "vddrfa1p7", 1872000, 2040000,  302000 },
-	{ "vddrfa1p2", 1256000, 1500000,  257000 },
+	{ "vddrfa1p2", 1272000, 1500000,  257000 },
 	{ "vddrfa2p2", 2200000, 2210000, 1700000 },
 	{ "vddasd",    2800000, 3544000,     200 },
 };
@@ -137,7 +137,7 @@ static int sm7325_btpower_set_locked(struct sm7325_btpower *bp, int mode)
 			return ret;
 		if (bp->bt_en) {
 			gpiod_set_value_cansleep(bp->bt_en, 0);
-			msleep(50);
+			msleep(100);
 			gpiod_set_value_cansleep(bp->bt_en, 1);
 			msleep(100);
 		}

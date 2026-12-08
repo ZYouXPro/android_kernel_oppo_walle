@@ -212,7 +212,10 @@
 			regulator-name = "vreg_s8b_1p256";
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1500000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_RET>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
+			regulator-allowed-modes = <RPMH_REGULATOR_MODE_RET
+						   RPMH_REGULATOR_MODE_AUTO>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l1b_0p912: ldo1 {
@@ -456,6 +459,7 @@
 			regulator-name = "vreg_s1c_2p2";
 			regulator-min-microvolt = <2190000>;
 			regulator-max-microvolt = <2210000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
 		vdd_px1:
@@ -902,11 +906,16 @@
 
 &usb_1 {
 	qcom,select-utmi-as-pipe-clk;
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
 	maximum-speed = "high-speed";
+	snps,dis_u2_susphy_quirk;
+	snps,dis_u3_susphy_quirk;
 	snps,dis_enblslpm_quirk;
 	snps,dis-u1-entry-quirk;
 	snps,dis-u2-entry-quirk;
+	snps,usb2-lpm-disable;
 	tx-fifo-resize;
 	phys = <&usb_1_hsphy>;
 	phy-names = "usb2-phy";
@@ -934,21 +943,23 @@
 };
 
 &qup_uart7_cts {
-	bias-bus-hold;
+	drive-strength = <2>;
+	bias-disable;
 };
 
 &qup_uart7_rts {
 	drive-strength = <2>;
-	bias-disable;
+	bias-pull-down;
 };
 
 &qup_uart7_tx {
 	drive-strength = <2>;
-	bias-disable;
+	bias-pull-up;
 };
 
 &qup_uart7_rx {
-	bias-pull-up;
+	drive-strength = <2>;
+	bias-disable;
 };
 
 &soc {
