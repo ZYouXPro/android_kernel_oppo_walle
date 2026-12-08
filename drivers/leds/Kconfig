@@ -1034,4 +1034,10 @@ source "drivers/leds/trigger/Kconfig"
 comment "Simatic LED drivers"
 source "drivers/leds/simatic/Kconfig"
 
+config LEDS_QTI_FLASH
+	tristate "Qualcomm Technologies, Inc. SPMI Flash LED driver"
+	depends on LEDS_CLASS_FLASH && REGMAP_SPMI
+	help
+	  QTI PM8350C SPMI flash/torch LED driver with trigger support for Spectra camera.
+
 endif # NEW_LEDS
