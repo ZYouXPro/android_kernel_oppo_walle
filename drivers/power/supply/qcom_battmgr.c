@@ -6,12 +6,15 @@
  */
 #include <linux/auxiliary_bus.h>
 #include <linux/module.h>
+#include "../../base/base.h"
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
 #include <linux/math.h>
@@ -74,6 +77,20 @@ enum qcom_battmgr_variant {
 #define BATT_CHG_CTRL_EN		24
 #define BATT_CHG_CTRL_START_THR		25
 #define BATT_CHG_CTRL_END_THR		26
+/* Original 9RT Oplus firmware extensions, GET requests only. */
+#define MARTINI_BATT_AUTH		30
+#define MARTINI_BATT_HMAC		41
+#define MARTINI_BATT_CHARGE_ENABLE	24
+#define MARTINI_BATT_SEND_CHG_STATUS	39
+#define MARTINI_USB_ADAPTER_SUBTYPE	10
+#define MARTINI_USB_VOOC_STATUS		12
+#define MARTINI_USB_VOOC_ENABLE		13
+#define MARTINI_USB_FAST_TYPE		22
+#define MARTINI_OEM_READ_BUFFER		0x10000
+#define MARTINI_GAUGE_WORDS		64
+/* Verified stock Martini DT: two cells, 4500 mAh pack capacity. */
+#define MARTINI_BATTERY_CELLS		2
+#define MARTINI_DESIGN_CAPACITY_MAH	4500
 
 #define BATTMGR_USB_PROPERTY_GET	0x32
 #define BATTMGR_USB_PROPERTY_SET	0x33
@@ -104,6 +121,17 @@ enum qcom_battmgr_variant {
 #define CHARGE_CTRL_END_THR_MIN		55
 #define CHARGE_CTRL_END_THR_MAX		100
 #define CHARGE_CTRL_DELTA_SOC		5
+
+struct martini_gauge_request {
+	struct pmic_glink_hdr hdr;
+	__le32 data_size;
+};
+
+struct martini_gauge_response {
+	struct pmic_glink_hdr hdr;
+	__le32 data[MARTINI_GAUGE_WORDS];
+	__le32 data_size;
+};
 
 struct qcom_battmgr_enable_request {
 	struct pmic_glink_hdr hdr;
@@ -258,6 +286,10 @@ struct qcom_battmgr_info {
 	unsigned int capacity_warning;
 	unsigned int cycle_count;
 	unsigned int charge_count;
+	unsigned int charge_limit_max;
+	unsigned int martini_auth;
+	unsigned int martini_hmac;
+	unsigned int martini_charge_enable;
 	bool charge_ctrl_enable;
 	unsigned int charge_ctrl_start;
 	unsigned int charge_ctrl_end;
@@ -299,6 +331,11 @@ struct qcom_battmgr_usb {
 	unsigned int current_max;
 	unsigned int current_limit;
 	unsigned int usb_type;
+	unsigned int adapter_type;
+	unsigned int adapter_subtype;
+	unsigned int vooc_status;
+	unsigned int vooc_enable;
+	unsigned int fast_type;
 };
 
 struct qcom_battmgr_wireless {
@@ -334,8 +371,16 @@ struct qcom_battmgr {
 	struct qcom_battmgr_wireless wireless;
 
 	struct work_struct enable_work;
+	struct work_struct martini_vooc_status_work;
 	struct delayed_work martini_snapshot;
 	bool martini;
+	unsigned int thermal_level;
+	struct class_compat *martini_chg_class;
+	struct kobject *martini_virtual_charger;
+	struct proc_dir_entry *martini_charger_proc;
+	u32 martini_gauge[MARTINI_GAUGE_WORDS];
+	unsigned long martini_gauge_updated;
+	bool martini_gauge_valid;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -362,6 +407,36 @@ static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t
 		return -ETIMEDOUT;
 
 	return battmgr->error;
+}
+
+static int martini_battmgr_update_gauge(struct qcom_battmgr *battmgr)
+{
+	struct martini_gauge_request req = {
+		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
+		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
+		.hdr.opcode = cpu_to_le32(MARTINI_OEM_READ_BUFFER),
+		.data_size = cpu_to_le32(sizeof(battmgr->martini_gauge)),
+	};
+
+	lockdep_assert_held(&battmgr->lock);
+	if (battmgr->martini_gauge_valid &&
+	    time_before(jiffies, battmgr->martini_gauge_updated + 5 * HZ))
+		return 0;
+	return qcom_battmgr_request(battmgr, &req, sizeof(req));
+}
+
+static int martini_battmgr_gauge_soh(struct qcom_battmgr *battmgr)
+{
+	u32 raw_soh = battmgr->martini_gauge[8];
+	u32 cell_fcc = battmgr->martini_gauge[6];
+
+	if (raw_soh > 0 && raw_soh <= 100)
+		return raw_soh;
+	/* Match the stock battery_fcc calculation before its SOH fallback. */
+	if (!cell_fcc || cell_fcc > MARTINI_DESIGN_CAPACITY_MAH)
+		return -ENODATA;
+	return min_t(u32, 100, cell_fcc * MARTINI_BATTERY_CELLS * 100 /
+				 MARTINI_DESIGN_CAPACITY_MAH);
 }
 
 static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
@@ -455,6 +530,109 @@ static const u8 sm8350_bat_prop_map[] = {
 	[POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD] = BATT_CHG_CTRL_END_THR,
 };
 
+/* Stock status describes the charging session, not instantaneous net current. */
+static int martini_battmgr_stock_state(bool online, bool present, bool enabled,
+				     bool authenticated, bool hmac, unsigned int health,
+				     unsigned int raw_status, unsigned int capacity)
+{
+	if (!online)
+		return POWER_SUPPLY_STATUS_DISCHARGING;
+	if (!present || !enabled || !authenticated || !hmac)
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	switch (health) {
+	case POWER_SUPPLY_HEALTH_GOOD:
+	case POWER_SUPPLY_HEALTH_WARM:
+	case POWER_SUPPLY_HEALTH_COOL:
+		break;
+	default:
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	}
+	if (raw_status == POWER_SUPPLY_STATUS_FULL && capacity == 100)
+		return POWER_SUPPLY_STATUS_FULL;
+	return POWER_SUPPLY_STATUS_CHARGING;
+}
+
+static int martini_battmgr_charging_status(struct qcom_battmgr *battmgr,
+					   union power_supply_propval *val)
+{
+	static const unsigned int properties[] = {
+		BATT_PRESENT, MARTINI_BATT_CHARGE_ENABLE, MARTINI_BATT_AUTH,
+		MARTINI_BATT_HMAC, BATT_HEALTH, BATT_STATUS, BATT_CAPACITY,
+	};
+	unsigned int i;
+	int ret;
+
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, USB_ONLINE, 0);
+	if (ret)
+		goto unlock;
+	if (!battmgr->usb.online) {
+		val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		goto unlock;
+	}
+	for (i = 0; i < ARRAY_SIZE(properties); i++) {
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+						    properties[i], 0);
+		if (ret)
+			goto unlock;
+	}
+	if (battmgr->info.martini_auth > 1 || battmgr->info.martini_hmac > 1 ||
+	    battmgr->info.martini_charge_enable > 1) {
+		ret = -ENODATA;
+		goto unlock;
+	}
+	val->intval = martini_battmgr_stock_state(battmgr->usb.online, battmgr->info.present,
+			battmgr->info.martini_charge_enable, battmgr->info.martini_auth,
+			battmgr->info.martini_hmac, battmgr->status.health,
+			battmgr->status.status, battmgr->status.percent);
+unlock:
+	mutex_unlock(&battmgr->lock);
+	return ret;
+}
+
+static int martini_battmgr_pack_property(struct qcom_battmgr *battmgr,
+				       enum power_supply_property psp,
+				       union power_supply_propval *val)
+{
+	u32 value;
+	int ret;
+
+	mutex_lock(&battmgr->lock);
+	ret = martini_battmgr_update_gauge(battmgr);
+	if (ret)
+		goto unlock;
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		val->intval = MARTINI_DESIGN_CAPACITY_MAH * 1000;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		value = battmgr->martini_gauge[psp == POWER_SUPPLY_PROP_CHARGE_FULL ? 6 : 4];
+		if ((psp == POWER_SUPPLY_PROP_CHARGE_FULL && !value) ||
+		    value > MARTINI_DESIGN_CAPACITY_MAH) {
+			ret = -ENODATA;
+			break;
+		}
+		val->intval = value * MARTINI_BATTERY_CELLS * 1000;
+		break;
+	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+		val->intval = battmgr->martini_gauge[7];
+		break;
+	case POWER_SUPPLY_PROP_STATE_OF_HEALTH:
+		ret = martini_battmgr_gauge_soh(battmgr);
+		if (ret >= 0) {
+			val->intval = ret;
+			ret = 0;
+		}
+		break;
+	default:
+		ret = -EINVAL;
+	}
+unlock:
+	mutex_unlock(&battmgr->lock);
+	return ret;
+}
+
 static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
 					  enum power_supply_property psp)
 {
@@ -512,6 +690,51 @@ out_unlock:
 	return ret;
 }
 
+/* Stock qcom,thermal-mitigation values, expressed in microamps. */
+static const u32 martini_charge_limits[] = { 0, 3000000, 1500000, 1000000, 500000 };
+
+static int martini_battmgr_set_thermal_limit(struct qcom_battmgr *battmgr, int level)
+{
+	u32 current_limit;
+	int ret;
+
+	if (level < 0 || level >= ARRAY_SIZE(martini_charge_limits))
+		return -EINVAL;
+
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					    BATT_CHG_CTRL_LIM_MAX, 0);
+	if (ret)
+		goto unlock;
+
+	/* Level zero restores the firmware's supported charge current. */
+	current_limit = battmgr->info.charge_limit_max;
+	if (level)
+		current_limit = min(current_limit, martini_charge_limits[level]);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+					    BATT_CHG_CTRL_LIM, current_limit);
+	if (!ret)
+		battmgr->thermal_level = level;
+unlock:
+	mutex_unlock(&battmgr->lock);
+	return ret;
+}
+
+static enum power_supply_usb_type martini_battmgr_usb_type(unsigned int type)
+{
+	/* Qualcomm firmware retains the Android 5.4 USB type numbering. */
+	switch (type) {
+	case 0 ... 8:
+		return type;
+	case 9:
+		return POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID;
+	case 0x80 ... 0x82:
+		return POWER_SUPPLY_USB_TYPE_DCP;
+	default:
+		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	}
+}
+
 static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 					 enum power_supply_property psp,
 					 union power_supply_propval *val)
@@ -522,6 +745,26 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 
 	if (!battmgr->service_up)
 		return -EAGAIN;
+
+	if (battmgr->martini && psp == POWER_SUPPLY_PROP_STATUS)
+		return martini_battmgr_charging_status(battmgr, val);
+
+	if (battmgr->martini &&
+	    (psp == POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN ||
+	     psp == POWER_SUPPLY_PROP_CHARGE_FULL ||
+	     psp == POWER_SUPPLY_PROP_CHARGE_COUNTER ||
+	     psp == POWER_SUPPLY_PROP_CYCLE_COUNT ||
+	     psp == POWER_SUPPLY_PROP_STATE_OF_HEALTH))
+		return martini_battmgr_pack_property(battmgr, psp, val);
+
+	if (battmgr->martini && psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT) {
+		val->intval = battmgr->thermal_level;
+		return 0;
+	}
+	if (battmgr->martini && psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX) {
+		val->intval = ARRAY_SIZE(martini_charge_limits) - 1;
+		return 0;
+	}
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
 	    battmgr->variant == QCOM_BATTMGR_X1E80100)
@@ -563,7 +806,10 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 		val->intval = battmgr->status.voltage_ocv;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		val->intval = battmgr->status.current_now;
+		/* The stock ColorOS health/engineering interface consumes mA. */
+		val->intval = battmgr->martini ?
+			DIV_ROUND_CLOSEST(battmgr->status.current_now, 1000) :
+			battmgr->status.current_now;
 		break;
 	case POWER_SUPPLY_PROP_POWER_NOW:
 		val->intval = battmgr->status.power_now;
@@ -790,6 +1036,9 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
 	if (!battmgr->service_up)
 		return -EAGAIN;
 
+	if (battmgr->martini && psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT)
+		return martini_battmgr_set_thermal_limit(battmgr, pval->intval);
+
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 		return qcom_battmgr_set_charge_start_threshold(battmgr, pval->intval);
@@ -872,6 +1121,36 @@ static const struct power_supply_desc x1e80100_bat_psy_desc = {
 	.set_property = qcom_battmgr_bat_set_property,
 	.property_is_writeable = qcom_battmgr_bat_is_writeable,
 };
+
+static const enum power_supply_property martini_bat_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_MODEL_NAME,
+	POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
+	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
+	POWER_SUPPLY_PROP_POWER_NOW,
+};
+
+static int martini_battmgr_bat_is_writeable(struct power_supply *psy,
+					 enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT;
+}
 
 static const enum power_supply_property sm8350_bat_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
@@ -1046,7 +1325,9 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
 		val->intval = battmgr->usb.current_limit;
 		break;
 	case POWER_SUPPLY_PROP_USB_TYPE:
-		val->intval = battmgr->usb.usb_type;
+		val->intval = battmgr->martini ?
+			martini_battmgr_usb_type(battmgr->usb.adapter_type) :
+			battmgr->usb.usb_type;
 		break;
 	default:
 		return -EINVAL;
@@ -1075,6 +1356,52 @@ static const struct power_supply_desc sc8280xp_usb_psy_desc = {
 		     BIT(POWER_SUPPLY_USB_TYPE_PD_DRP)  |
 		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS)  |
 		     BIT(POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID),
+};
+
+static int martini_battmgr_usb_is_writeable(struct power_supply *psy,
+					 enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
+}
+
+static int martini_battmgr_usb_set_property(struct power_supply *psy,
+					 enum power_supply_property psp,
+					 const union power_supply_propval *val)
+{
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+	u32 limit = val->intval < 0 ? U32_MAX : val->intval;
+	int ret;
+
+	if (!READ_ONCE(battmgr->service_up))
+		return -EAGAIN;
+	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
+		return -EINVAL;
+
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+					    USB_ADAP_TYPE, 0);
+	if (ret)
+		goto unlock;
+	/* Match the stock driver's SDP/PD-only input limit policy. */
+	if (battmgr->usb.adapter_type != 1 && battmgr->usb.adapter_type != 6) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+					    USB_INPUT_CURR_LIMIT, limit);
+unlock:
+	mutex_unlock(&battmgr->lock);
+	return ret;
+}
+
+static const enum power_supply_property martini_usb_props[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CURRENT_MAX,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+	POWER_SUPPLY_PROP_USB_TYPE,
 };
 
 static const enum power_supply_property sm8350_usb_props[] = {
@@ -1214,6 +1541,24 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 
 	notification = le32_to_cpu(msg->notification);
 	notification &= 0xff;
+	if (battmgr->martini) {
+		switch (notification) {
+		case 0x59: /* BC_CHG_STATUS_GET requests an AP response. */
+			schedule_work(&battmgr->martini_vooc_status_work);
+			return;
+		case 0x47: /* ADSP VOOC state changed. */
+		case 0x55: /* PD SuperVOOC adapter detected. */
+		case 0x56: /* Charger inserted. */
+		case 0x57: /* Charger removed. */
+		case 0x67: /* Abnormal PD SuperVOOC adapter. */
+			dev_info(battmgr->dev, "martini_vooc_notify: event=%#x\n",
+				 notification);
+			mod_delayed_work(system_wq, &battmgr->martini_snapshot, 0);
+			power_supply_changed(battmgr->bat_psy);
+			power_supply_changed(battmgr->usb_psy);
+			return;
+		}
+	}
 	switch (notification) {
 	case NOTIF_BAT_INFO:
 		battmgr->info.valid = false;
@@ -1223,7 +1568,13 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 	case NOTIF_BAT_CHARGING_STATE:
 		power_supply_changed(battmgr->bat_psy);
 		break;
+	case 0x39: /* Original Oplus USB online/offline and APSD notifications. */
+	case 0x3a:
+	case 0x3d:
+	case 0x3e:
+	case 0x3f:
 	case NOTIF_USB_PROPERTY:
+		power_supply_changed(battmgr->bat_psy);
 		power_supply_changed(battmgr->usb_psy);
 		if (battmgr->martini)
 			schedule_delayed_work(&battmgr->martini_snapshot, 3 * HZ);
@@ -1419,11 +1770,27 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		}
 
 		switch (property) {
+		case MARTINI_BATT_CHARGE_ENABLE:
+			battmgr->info.martini_charge_enable = le32_to_cpu(resp->intval.value);
+			break;
+		case MARTINI_BATT_AUTH:
+			battmgr->info.martini_auth = le32_to_cpu(resp->intval.value);
+			break;
+		case MARTINI_BATT_HMAC:
+			battmgr->info.martini_hmac = le32_to_cpu(resp->intval.value);
+			break;
 		case BATT_STATUS:
 			battmgr->status.status = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_HEALTH:
-			battmgr->status.health = le32_to_cpu(resp->intval.value);
+			val = le32_to_cpu(resp->intval.value);
+			if (battmgr->martini) {
+				if (val > 14)
+					val = POWER_SUPPLY_HEALTH_UNKNOWN;
+				else if (val >= 5)
+					val++;
+			}
+			battmgr->status.health = val;
 			break;
 		case BATT_PRESENT:
 			battmgr->info.present = le32_to_cpu(resp->intval.value);
@@ -1445,6 +1812,9 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		case BATT_VOLT_MAX:
 			battmgr->info.voltage_max = le32_to_cpu(resp->intval.value);
+			break;
+		case BATT_CHG_CTRL_LIM_MAX:
+			battmgr->info.charge_limit_max = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_CURR_NOW:
 			battmgr->status.current_now = le32_to_cpu(resp->intval.value);
@@ -1509,6 +1879,18 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			goto out_complete;
 
 		switch (property) {
+		case MARTINI_USB_ADAPTER_SUBTYPE:
+			battmgr->usb.adapter_subtype = le32_to_cpu(resp->intval.value);
+			break;
+		case MARTINI_USB_VOOC_STATUS:
+			battmgr->usb.vooc_status = le32_to_cpu(resp->intval.value);
+			break;
+		case MARTINI_USB_VOOC_ENABLE:
+			battmgr->usb.vooc_enable = le32_to_cpu(resp->intval.value);
+			break;
+		case MARTINI_USB_FAST_TYPE:
+			battmgr->usb.fast_type = le32_to_cpu(resp->intval.value);
+			break;
 		case USB_ONLINE:
 			battmgr->usb.online = le32_to_cpu(resp->intval.value);
 			break;
@@ -1528,6 +1910,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->usb.current_limit = le32_to_cpu(resp->intval.value);
 			break;
 		case USB_ADAP_TYPE:
+			battmgr->usb.adapter_type = le32_to_cpu(resp->intval.value);
+			break;
 		case USB_TYPE:
 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
 			break;
@@ -1571,6 +1955,14 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 		break;
+	case BATTMGR_BAT_PROPERTY_SET:
+	case BATTMGR_USB_PROPERTY_SET:
+		if (payload_len != sizeof(resp->intval)) {
+			battmgr->error = -ENODATA;
+			break;
+		}
+		battmgr->error = le32_to_cpu(resp->intval.result) ? -EIO : 0;
+		break;
 	case BATTMGR_REQUEST_NOTIFICATION:
 	case BATTMGR_CHG_CTRL_LIMIT_EN:
 		battmgr->error = 0;
@@ -1589,6 +1981,32 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 	const struct pmic_glink_hdr *hdr = data;
 	struct qcom_battmgr *battmgr = priv;
 	unsigned int opcode = le32_to_cpu(hdr->opcode);
+
+	if (battmgr->martini && opcode == MARTINI_OEM_READ_BUFFER) {
+		const struct martini_gauge_response *resp = data;
+		u32 bytes;
+		unsigned int i;
+
+		if (len != sizeof(*resp)) {
+			battmgr->error = -ENODATA;
+			complete(&battmgr->ack);
+			return;
+		}
+		bytes = le32_to_cpu(resp->data_size);
+		if (bytes < 9 * sizeof(__le32) || bytes > sizeof(resp->data) ||
+		    bytes % sizeof(__le32)) {
+			battmgr->error = -ENODATA;
+			complete(&battmgr->ack);
+			return;
+		}
+		for (i = 0; i < bytes / sizeof(__le32); i++)
+			battmgr->martini_gauge[i] = le32_to_cpu(resp->data[i]);
+		battmgr->martini_gauge_updated = jiffies;
+		battmgr->martini_gauge_valid = true;
+		battmgr->error = 0;
+		complete(&battmgr->ack);
+		return;
+	}
 
 	if (opcode == BATTMGR_NOTIFICATION)
 		qcom_battmgr_notification(battmgr, data, len);
@@ -1632,7 +2050,7 @@ static void martini_battmgr_snapshot_worker(struct work_struct *work)
 	max = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, USB_CURR_MAX, 0);
 	dev_info(battmgr->dev,
 		 "martini_charge: online=1 type=%u(%d) vbus_uv=%u(%d) input_ua=%u(%d) icl_ua=%u(%d) max_ua=%u(%d)\n",
-		 battmgr->usb.usb_type, type, battmgr->usb.voltage_now, voltage,
+		 battmgr->usb.adapter_type, type, battmgr->usb.voltage_now, voltage,
 		 battmgr->usb.current_now, input, battmgr->usb.current_limit, limit,
 		 battmgr->usb.current_max, max);
 
@@ -1644,7 +2062,57 @@ static void martini_battmgr_snapshot_worker(struct work_struct *work)
 		 "martini_charge: status=%u(%d) battery_ua=%d(%d) temp_decic=%u(%d) counter_uah=%u(%d)\n",
 		 battmgr->status.status, status, battmgr->status.current_now, current_ua,
 		 battmgr->status.temperature, temperature, battmgr->info.charge_count, charge);
+	{
+		int auth_ret, hmac_ret, soh_ret, fcc_ret, design_ret, gauge_ret;
+
+		auth_ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, MARTINI_BATT_AUTH, 0);
+		hmac_ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, MARTINI_BATT_HMAC, 0);
+		soh_ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_SOH, 0);
+		fcc_ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CHG_FULL, 0);
+		design_ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CHG_FULL_DESIGN, 0);
+		gauge_ret = martini_battmgr_update_gauge(battmgr);
+		{
+			int phase_ret;
+
+			phase_ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+							 BATT_CHG_TYPE, 0);
+			dev_info(battmgr->dev, "martini_charge_phase: raw_status=%u phase=%u ret=%d\n",
+				 battmgr->status.status, battmgr->info.charge_type, phase_ret);
+		}
+		{
+			int en, phy, phy_en, subtype, fast;
+
+			en = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+						    MARTINI_BATT_CHARGE_ENABLE, 0);
+			phy = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+						     MARTINI_USB_VOOC_STATUS, 0);
+			phy_en = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+							MARTINI_USB_VOOC_ENABLE, 0);
+			subtype = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+							 MARTINI_USB_ADAPTER_SUBTYPE, 0);
+			fast = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+						      MARTINI_USB_FAST_TYPE, 0);
+			dev_info(battmgr->dev,
+				 "martini_vooc: charge_en=%u(%d) phy=%#x(%d) phy_en=%u(%d) subtype=%u(%d) fast_type=%#x(%d)\n",
+				 battmgr->info.martini_charge_enable, en, battmgr->usb.vooc_status, phy,
+				 battmgr->usb.vooc_enable, phy_en, battmgr->usb.adapter_subtype, subtype,
+				 battmgr->usb.fast_type, fast);
+		}
+		dev_info(battmgr->dev,
+			 "martini_oem_gauge: ret=%d cell_fcc_mah=%u cycles=%u raw_soh=%u pack_design_mah=%u cells=%u\n",
+			 gauge_ret, battmgr->martini_gauge[6], battmgr->martini_gauge[7],
+			 battmgr->martini_gauge[8], MARTINI_DESIGN_CAPACITY_MAH, MARTINI_BATTERY_CELLS);
+		dev_info(battmgr->dev,
+			 "martini_battery_health: auth=%u(%d) hmac=%u(%d) soh=%u(%d) fcc_uah=%u(%d) design_uah=%u(%d)\n",
+			 battmgr->info.martini_auth, auth_ret, battmgr->info.martini_hmac, hmac_ret,
+			 battmgr->status.soh_percent, soh_ret, battmgr->info.last_full_capacity, fcc_ret,
+			 battmgr->info.design_capacity, design_ret);
+	}
 	mutex_unlock(&battmgr->lock);
+
+	/* Stock firmware status can remain unchanged while actual current changes. */
+	power_supply_changed(battmgr->bat_psy);
+	power_supply_changed(battmgr->usb_psy);
 
 	/* Keep sampling while external power is present. */
 	schedule_delayed_work(&battmgr->martini_snapshot, 30 * HZ);
@@ -1653,6 +2121,35 @@ static void martini_battmgr_snapshot_worker(struct work_struct *work)
 static void martini_battmgr_stop_snapshot(void *data)
 {
 	disable_delayed_work_sync(data);
+}
+
+/* PMIC GLINK callbacks must return before a synchronous request can complete. */
+static void martini_vooc_status_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr,
+						 martini_vooc_status_work);
+	int ret;
+
+	mutex_lock(&battmgr->lock);
+	if (!READ_ONCE(battmgr->service_up)) {
+		mutex_unlock(&battmgr->lock);
+		return;
+	}
+
+	/* Match stock BATT_SEND_CHG_STATUS using the firmware's actual enable. */
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					   MARTINI_BATT_CHARGE_ENABLE, 0);
+	if (!ret)
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+						   MARTINI_BATT_SEND_CHG_STATUS,
+						   battmgr->info.martini_charge_enable);
+	mutex_unlock(&battmgr->lock);
+	dev_info(battmgr->dev, "martini_vooc_reply: charge-state response ret=%d\n", ret);
+}
+
+static void martini_battmgr_stop_vooc_status(void *data)
+{
+	cancel_work_sync(data);
 }
 
 static void qcom_battmgr_enable_worker(struct work_struct *work)
@@ -1667,6 +2164,16 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 
 	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+	if (!ret && battmgr->martini) {
+		int phy_ret;
+
+		phy_ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+						    MARTINI_USB_VOOC_ENABLE, 0);
+		if (!phy_ret && !battmgr->usb.vooc_enable)
+			phy_ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+							    MARTINI_USB_VOOC_ENABLE, 1);
+		dev_info(battmgr->dev, "martini_vooc_init: stock PHY initialization ret=%d\n", phy_ret);
+	}
 	mutex_unlock(&battmgr->lock);
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
@@ -1683,7 +2190,269 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 		schedule_work(&battmgr->enable_work);
 	} else {
 		battmgr->service_up = false;
+		battmgr->martini_gauge_valid = false;
 	}
+}
+
+/* The original Oplus battery/charge_now ABI contains charger mV. */
+static ssize_t martini_charge_now_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+	unsigned int voltage;
+	int ret;
+
+	if (!READ_ONCE(battmgr->service_up))
+		return -EAGAIN;
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+					    USB_VOLT_NOW, 0);
+	voltage = battmgr->usb.voltage_now;
+	mutex_unlock(&battmgr->lock);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", voltage / 1000);
+}
+
+static struct device_attribute martini_charge_now_attr =
+	__ATTR(charge_now, 0444, martini_charge_now_show, NULL);
+
+static ssize_t martini_battery_health_show(struct device *dev,
+					  struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+	u32 property;
+	int value = 0, ret;
+
+	if (!READ_ONCE(battmgr->service_up))
+		return -EAGAIN;
+	mutex_lock(&battmgr->lock);
+	if (!strcmp(attr->attr.name, "authenticate") || !strcmp(attr->attr.name, "hmac")) {
+		property = !strcmp(attr->attr.name, "authenticate") ?
+			MARTINI_BATT_AUTH : MARTINI_BATT_HMAC;
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, property, 0);
+		if (ret)
+			goto unlock;
+		value = property == MARTINI_BATT_AUTH ?
+			battmgr->info.martini_auth : battmgr->info.martini_hmac;
+		if (value < 0 || value > 1)
+			ret = -ENODATA;
+	} else {
+		ret = martini_battmgr_update_gauge(battmgr);
+		if (ret)
+			goto unlock;
+		if (!strcmp(attr->attr.name, "battery_fcc")) {
+			if (!battmgr->martini_gauge[6] ||
+			    battmgr->martini_gauge[6] > MARTINI_DESIGN_CAPACITY_MAH) {
+				ret = -ENODATA;
+				goto unlock;
+			}
+			value = battmgr->martini_gauge[6] * MARTINI_BATTERY_CELLS;
+		} else if (!strcmp(attr->attr.name, "design_capacity")) {
+			value = MARTINI_DESIGN_CAPACITY_MAH;
+		} else if (!strcmp(attr->attr.name, "battery_cc")) {
+			value = battmgr->martini_gauge[7];
+		} else {
+			value = martini_battmgr_gauge_soh(battmgr);
+			if (value < 0) {
+				ret = value;
+				goto unlock;
+			}
+			if (!strcmp(attr->attr.name, "smartchg_soh_support"))
+				value = 1;
+		}
+	}
+unlock:
+	mutex_unlock(&battmgr->lock);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%d\n", value);
+}
+
+static struct device_attribute martini_auth_attr =
+	__ATTR(authenticate, 0444, martini_battery_health_show, NULL);
+static struct device_attribute martini_hmac_attr =
+	__ATTR(hmac, 0444, martini_battery_health_show, NULL);
+static struct device_attribute martini_soh_attr =
+	__ATTR(battery_soh, 0444, martini_battery_health_show, NULL);
+static struct device_attribute martini_ui_soh_attr =
+	__ATTR(battery_ui_soh, 0444, martini_battery_health_show, NULL);
+static struct device_attribute martini_soh_support_attr =
+	__ATTR(smartchg_soh_support, 0444, martini_battery_health_show, NULL);
+static struct device_attribute martini_fcc_attr =
+	__ATTR(battery_fcc, 0444, martini_battery_health_show, NULL);
+static struct device_attribute martini_design_attr =
+	__ATTR(design_capacity, 0444, martini_battery_health_show, NULL);
+
+static struct device_attribute martini_cc_attr =
+	__ATTR(battery_cc, 0444, martini_battery_health_show, NULL);
+
+static ssize_t martini_fast_charge_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+	u32 value, status;
+	int ret;
+
+	if (!READ_ONCE(battmgr->service_up))
+		return -EAGAIN;
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+					    MARTINI_USB_VOOC_STATUS, 0);
+	if (ret)
+		goto unlock;
+	status = battmgr->usb.vooc_status & 0xff;
+	if (!strcmp(attr->attr.name, "fast_chg_type")) {
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+						    MARTINI_USB_ADAPTER_SUBTYPE, 0);
+		if (ret)
+			goto unlock;
+		value = battmgr->usb.adapter_subtype;
+		/* Stock uses the adapter ID from VOOC status before USB subtype. */
+		if (status == 1 || status == 2 || status == 8) {
+			u32 adapter = (battmgr->usb.vooc_status >> 8) & 0x7f;
+
+			if (!adapter) {
+				ret = qcom_battmgr_request_property(battmgr,
+					BATTMGR_USB_PROPERTY_GET, MARTINI_USB_FAST_TYPE, 0);
+				if (ret)
+					goto unlock;
+				adapter = battmgr->usb.fast_type;
+			}
+			if (adapter)
+				value = adapter;
+		}
+	} else if (!strcmp(attr->attr.name, "voocchg_ing")) {
+		value = status == 2; /* Original ADSP_VPHY_FAST_NOTIFY_ONGOING. */
+	} else if (!strcmp(attr->attr.name, "voocphy_status")) {
+		value = battmgr->usb.vooc_status;
+	} else {
+		value = status == 1 || status == 2; /* PRESENT or ONGOING. */
+	}
+unlock:
+	mutex_unlock(&battmgr->lock);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", value);
+}
+
+static ssize_t martini_charge_technology_show(struct device *dev,
+					    struct device_attribute *attr, char *buf)
+{
+	/* Stock 9RT DT qcom,vooc_project, a capability rather than active state. */
+	return sysfs_emit(buf, "3\n");
+}
+
+static struct device_attribute martini_fast_charge_attr =
+	__ATTR(fast_charge, 0444, martini_fast_charge_show, NULL);
+static struct device_attribute martini_vooc_ing_attr =
+	__ATTR(voocchg_ing, 0444, martini_fast_charge_show, NULL);
+static struct device_attribute martini_fast_type_attr =
+	__ATTR(fast_chg_type, 0444, martini_fast_charge_show, NULL);
+static struct device_attribute martini_vooc_status_attr =
+	__ATTR(voocphy_status, 0444, martini_fast_charge_show, NULL);
+static struct device_attribute martini_charge_technology_attr =
+	__ATTR(charge_technology, 0444, martini_charge_technology_show, NULL);
+
+static struct attribute *martini_usb_attrs[] = {
+	&martini_fast_type_attr.attr,
+	&martini_vooc_status_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group martini_usb_group = {
+	.attrs = martini_usb_attrs,
+};
+
+static const struct attribute_group *martini_usb_groups[] = {
+	&martini_usb_group,
+	NULL,
+};
+
+static struct attribute *martini_battery_attrs[] = {
+	&martini_fast_charge_attr.attr,
+	&martini_vooc_ing_attr.attr,
+	&martini_charge_technology_attr.attr,
+	&martini_cc_attr.attr,
+	&martini_auth_attr.attr,
+	&martini_hmac_attr.attr,
+	&martini_soh_attr.attr,
+	&martini_ui_soh_attr.attr,
+	&martini_soh_support_attr.attr,
+	&martini_fcc_attr.attr,
+	&martini_design_attr.attr,
+	&martini_charge_now_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group martini_battery_group = {
+	.attrs = martini_battery_attrs,
+};
+
+static const struct attribute_group *martini_battery_groups[] = {
+	&martini_battery_group,
+	NULL,
+};
+
+static int martini_battmgr_hmac_proc_show(struct seq_file *file, void *unused)
+{
+	struct qcom_battmgr *battmgr = file->private;
+	u32 hmac;
+	int ret;
+
+	if (!READ_ONCE(battmgr->service_up))
+		return -EAGAIN;
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					    MARTINI_BATT_HMAC, 0);
+	hmac = battmgr->info.martini_hmac;
+	mutex_unlock(&battmgr->lock);
+	if (ret)
+		return ret;
+	if (hmac > 1)
+		return -ENODATA;
+	seq_printf(file, "%u", hmac);
+	return 0;
+}
+
+static int martini_battmgr_hmac_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, martini_battmgr_hmac_proc_show, pde_data(inode));
+}
+
+static const struct proc_ops martini_hmac_proc_ops = {
+	.proc_open = martini_battmgr_hmac_proc_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static void martini_battmgr_remove_proc(void *data)
+{
+	struct qcom_battmgr *battmgr = data;
+
+	proc_remove(battmgr->martini_charger_proc);
+}
+
+static void martini_battmgr_remove_virtual_charger(void *data)
+{
+	struct kobject *charger = data;
+
+	sysfs_remove_link(charger, "usb");
+	sysfs_remove_link(charger, "battery");
+	kobject_put(charger);
+}
+
+static void martini_battmgr_remove_class(void *data)
+{
+	struct qcom_battmgr *battmgr = data;
+
+	class_compat_remove_link(battmgr->martini_chg_class, &battmgr->usb_psy->dev);
+	class_compat_remove_link(battmgr->martini_chg_class, &battmgr->bat_psy->dev);
+	class_compat_unregister(battmgr->martini_chg_class);
 }
 
 static const struct of_device_id qcom_battmgr_of_variants[] = {
@@ -1785,7 +2554,17 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			stock_descs[0] = *psy_desc;
 			stock_descs[1] = *usb_desc;
 			stock_descs[2] = *wls_desc;
+			psy_cfg.attr_grp = martini_battery_groups;
+			psy_cfg_supply.attr_grp = martini_usb_groups;
 			stock_descs[0].name = "battery";
+			stock_descs[0].properties = martini_bat_props;
+			stock_descs[0].num_properties = ARRAY_SIZE(martini_bat_props);
+			stock_descs[0].set_property = qcom_battmgr_bat_set_property;
+			stock_descs[0].property_is_writeable = martini_battmgr_bat_is_writeable;
+			stock_descs[1].properties = martini_usb_props;
+			stock_descs[1].num_properties = ARRAY_SIZE(martini_usb_props);
+			stock_descs[1].set_property = martini_battmgr_usb_set_property;
+			stock_descs[1].property_is_writeable = martini_battmgr_usb_is_writeable;
 			stock_descs[1].name = "usb";
 			stock_descs[2].name = "wireless";
 			psy_desc = &stock_descs[0];
@@ -1803,6 +2582,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return dev_err_probe(dev, PTR_ERR(battmgr->usb_psy),
 					     "failed to register USB power supply\n");
 
+		psy_cfg_supply.attr_grp = NULL;
 		battmgr->wls_psy = devm_power_supply_register(dev, wls_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->wls_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
@@ -1810,6 +2590,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	}
 
 	dev_info(dev, "SM8350 battery manager registered\n");
+	if (battmgr->martini)
+		dev_info(dev, "Martini charger: stock thermal, mA current and charger mV contracts enabled\n");
 
 	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
 						       qcom_battmgr_callback,
@@ -1819,11 +2601,66 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		return PTR_ERR(battmgr->client);
 
 	if (battmgr->martini) {
+		INIT_WORK(&battmgr->martini_vooc_status_work, martini_vooc_status_worker);
+		ret = devm_add_action_or_reset(dev, martini_battmgr_stop_vooc_status,
+					       &battmgr->martini_vooc_status_work);
+		if (ret)
+			return ret;
 		INIT_DELAYED_WORK(&battmgr->martini_snapshot, martini_battmgr_snapshot_worker);
 		ret = devm_add_action_or_reset(dev, martini_battmgr_stop_snapshot,
 					       &battmgr->martini_snapshot);
 		if (ret)
 			return ret;
+	}
+
+	if (battmgr->martini) {
+		battmgr->martini_chg_class = class_compat_register("oplus_chg");
+		if (!battmgr->martini_chg_class)
+			return -ENOMEM;
+		ret = class_compat_create_link(battmgr->martini_chg_class,
+					       &battmgr->bat_psy->dev);
+		if (ret) {
+			class_compat_unregister(battmgr->martini_chg_class);
+			return ret;
+		}
+		ret = class_compat_create_link(battmgr->martini_chg_class,
+					       &battmgr->usb_psy->dev);
+		if (ret) {
+			class_compat_remove_link(battmgr->martini_chg_class, &battmgr->bat_psy->dev);
+			class_compat_unregister(battmgr->martini_chg_class);
+			return ret;
+		}
+		ret = devm_add_action_or_reset(dev, martini_battmgr_remove_class, battmgr);
+		if (ret)
+			return ret;
+
+		/* ColorOS also opens the fixed /devices/virtual/oplus_chg path. */
+		battmgr->martini_virtual_charger = kobject_create_and_add(
+			"oplus_chg", virtual_device_parent());
+		if (!battmgr->martini_virtual_charger)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, martini_battmgr_remove_virtual_charger,
+					       battmgr->martini_virtual_charger);
+		if (ret)
+			return ret;
+		ret = sysfs_create_link(battmgr->martini_virtual_charger,
+					&battmgr->bat_psy->dev.kobj, "battery");
+		if (ret)
+			return ret;
+		ret = sysfs_create_link(battmgr->martini_virtual_charger,
+					&battmgr->usb_psy->dev.kobj, "usb");
+		if (ret)
+			return ret;
+
+		battmgr->martini_charger_proc = proc_mkdir("charger", NULL);
+		if (!battmgr->martini_charger_proc)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, martini_battmgr_remove_proc, battmgr);
+		if (ret)
+			return ret;
+		if (!proc_create_data("hmac", 0444, battmgr->martini_charger_proc,
+				      &martini_hmac_proc_ops, battmgr))
+			return -ENOMEM;
 	}
 
 	pmic_glink_client_register(battmgr->client);
