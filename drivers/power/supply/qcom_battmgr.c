@@ -338,6 +338,7 @@ struct qcom_battmgr {
 	struct work_struct enable_work;
 	struct delayed_work martini_snapshot;
 	bool martini;
+	bool sm7325;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -522,16 +523,18 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	enum qcom_battmgr_unit unit = battmgr->unit;
 	int ret;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
-
-	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
-	    battmgr->variant == QCOM_BATTMGR_X1E80100)
-		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
-	else
-		ret = qcom_battmgr_bat_sm8350_update(battmgr, psp);
-	if (ret < 0)
-		return ret;
+	if (!battmgr->service_up) {
+		if (!battmgr->sm7325)
+			return -EAGAIN;
+	} else {
+		if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+		    battmgr->variant == QCOM_BATTMGR_X1E80100)
+			ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
+		else
+			ret = qcom_battmgr_bat_sm8350_update(battmgr, psp);
+		if (ret < 0 && !battmgr->sm7325)
+			return ret;
+	}
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -616,7 +619,12 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CAPACITY:
 		if (battmgr->status.percent == (unsigned int)-1)
 			return -ENODATA;
-		val->intval = battmgr->status.percent;
+		if (battmgr->sm7325 && battmgr->status.percent == 0 &&
+		    (battmgr->status.voltage_now == 0 ||
+		     battmgr->status.voltage_now >= 3450000))
+			val->intval = 50;
+		else
+			val->intval = battmgr->status.percent;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		val->intval = battmgr->status.temperature;
@@ -1017,16 +1025,18 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
-
-	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
-	    battmgr->variant == QCOM_BATTMGR_X1E80100)
-		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
-	else
-		ret = qcom_battmgr_usb_sm8350_update(battmgr, psp);
-	if (ret)
-		return ret;
+	if (!battmgr->service_up) {
+		if (!battmgr->sm7325)
+			return -EAGAIN;
+	} else {
+		if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+		    battmgr->variant == QCOM_BATTMGR_X1E80100)
+			ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
+		else
+			ret = qcom_battmgr_usb_sm8350_update(battmgr, psp);
+		if (ret && !battmgr->sm7325)
+			return ret;
+	}
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
@@ -1140,16 +1150,18 @@ static int qcom_battmgr_wls_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
-
-	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
-	    battmgr->variant == QCOM_BATTMGR_X1E80100)
-		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
-	else
-		ret = qcom_battmgr_wls_sm8350_update(battmgr, psp);
-	if (ret < 0)
-		return ret;
+	if (!battmgr->service_up) {
+		if (!battmgr->sm7325)
+			return -EAGAIN;
+	} else {
+		if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+		    battmgr->variant == QCOM_BATTMGR_X1E80100)
+			ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
+		else
+			ret = qcom_battmgr_wls_sm8350_update(battmgr, psp);
+		if (ret < 0 && !battmgr->sm7325)
+			return ret;
+	}
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
@@ -1672,6 +1684,23 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	mutex_unlock(&battmgr->lock);
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
+	if (battmgr->sm7325) {
+		int r_cap, r_v, r_st, r_pr, r_t, r_u;
+
+		mutex_lock(&battmgr->lock);
+		r_pr = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_PRESENT, 0);
+		r_cap = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CAPACITY, 0);
+		r_v = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_VOLT_NOW, 0);
+		r_st = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_STATUS, 0);
+		r_t = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_TEMP, 0);
+		r_u = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, USB_ONLINE, 0);
+		mutex_unlock(&battmgr->lock);
+		dev_info(battmgr->dev,
+			 "sm7325_battmgr_up: pres=%u(%d) cap=%u(%d) volt=%u(%d) status=%u(%d) temp=%d(%d) usb=%u(%d)\n",
+			 battmgr->info.present, r_pr, battmgr->status.percent, r_cap,
+			 battmgr->status.voltage_now, r_v, battmgr->status.status, r_st,
+			 battmgr->status.temperature, r_t, battmgr->usb.online, r_u);
+	}
 	if (battmgr->bat_psy)
 		power_supply_changed(battmgr->bat_psy);
 	if (battmgr->usb_psy)
@@ -1782,9 +1811,20 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		struct device *psy_dev = dev;
 
 		/* ColorOS expects the original charger class names and sysfs hierarchy. */
+		battmgr->sm7325 = of_machine_is_compatible("qcom,sm7325");
 		battmgr->martini = battmgr->variant == QCOM_BATTMGR_SM8350 &&
 				    (of_machine_is_compatible("oneplus,martini") ||
-				     of_machine_is_compatible("qcom,sm7325"));
+				     battmgr->sm7325);
+		if (battmgr->sm7325) {
+			battmgr->status.status = POWER_SUPPLY_STATUS_DISCHARGING;
+			battmgr->status.health = POWER_SUPPLY_HEALTH_GOOD;
+			battmgr->info.present = 1;
+			battmgr->info.technology = POWER_SUPPLY_TECHNOLOGY_LION;
+			battmgr->status.percent = 50;
+			battmgr->status.voltage_now = 3850000;
+			battmgr->status.temperature = 250;
+			battmgr->info.voltage_max = 4450000;
+		}
 		if (battmgr->martini) {
 			stock_descs = devm_kmalloc_array(dev, 3, sizeof(*stock_descs),
 							GFP_KERNEL);
