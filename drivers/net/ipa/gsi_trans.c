@@ -8,6 +8,7 @@
 #include <linux/bits.h>
 #include <linux/dma-direction.h>
 #include <linux/refcount.h>
+#include <linux/of.h>
 #include <linux/scatterlist.h>
 #include <linux/types.h>
 
@@ -619,7 +620,19 @@ void gsi_trans_commit_wait(struct gsi_trans *trans)
 
 	__gsi_trans_commit(trans, true);
 
-	wait_for_completion(&trans->completion);
+	if (of_machine_is_compatible("oneplus,martini")) {
+		if (!wait_for_completion_timeout(&trans->completion,
+					 msecs_to_jiffies(5000))) {
+			dev_err(trans->gsi->dev,
+				"martini_gsi_wait: channel=%u used=%u stalled over 5 seconds\n",
+				trans->channel_id, trans->used_count);
+			dump_stack();
+			/* Hardware still owns the transaction and its DMA buffers. */
+			wait_for_completion(&trans->completion);
+		}
+	} else {
+		wait_for_completion(&trans->completion);
+	}
 
 out_trans_free:
 	gsi_trans_free(trans);
