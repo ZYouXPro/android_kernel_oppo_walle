@@ -37,3 +37,5 @@ ath11k_pci-y += mhi.o pci.o
 
 # for tracing framework to find trace.h
 CFLAGS_trace.o := -I$(src)
+
+obj-$(CONFIG_ATH11K_AHB) += wlan.o
