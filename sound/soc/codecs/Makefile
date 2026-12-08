@@ -878,3 +878,5 @@ obj-$(CONFIG_SND_SOC_SIMPLE_MUX)	+= snd-soc-simple-mux.o
 obj-y += martini-pm8350b-sdw.o
 
 obj-y += tfa98xx-v6/
+
+obj-y += btfm-slim-martini.o
