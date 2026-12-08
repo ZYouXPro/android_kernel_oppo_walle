@@ -58,6 +58,9 @@
 #define ILI7807S_RAW_MAX_STD		2048
 #define ILI7807S_RAW_MAX_HI		8192
 
+#define ILI7807S_INFO_HEX_ST_ADDR	0x4F
+#define ILI7807S_CORE_VER_1430		0x01040300
+
 #define ILI7807S_FW_RETRY_MS		1000
 #define ILI7807S_FW_MAX_RETRIES		45
 
@@ -82,6 +85,7 @@ struct ili7807s_ts {
 	u32 max_y;
 	u32 chip_pid;
 	bool high_res;
+	bool trans_xy;
 
 	/* DMA-safe SPI scratch buffers */
 	u8 *spi_tx;
@@ -490,6 +494,17 @@ static int ili7807s_parse_fw_hex(struct ili7807s_ts *ts, const u8 *raw, size_t r
 		ts->blocks[ILI7807S_BLK_TUNING].fix_mem_start :
 		(ts->blocks[ILI7807S_BLK_DATA].mem_start + ts->blocks[ILI7807S_BLK_DATA].len);
 
+	if (ts->blocks[ILI7807S_BLK_AP].end >= ILI7807S_INFO_HEX_ST_ADDR) {
+		const u8 *fw_info = ts->fw_buf + ts->blocks[ILI7807S_BLK_AP].end -
+				    ILI7807S_INFO_HEX_ST_ADDR;
+		u32 core_ver = get_unaligned_be32(fw_info + 68);
+		bool report_by_pixel = !!(fw_info[0] & 0x01);
+
+		ts->trans_xy = (core_ver >= ILI7807S_CORE_VER_1430) && report_by_pixel;
+		dev_info(ts->dev, "FW core_ver=0x%08x rib0=0x%02x trans_xy=%d\n",
+			 core_ver, fw_info[0], ts->trans_xy);
+	}
+
 	return 0;
 }
 
@@ -717,8 +732,8 @@ static irqreturn_t ili7807s_irq_handler(int irq, void *dev_id)
 			if (!(p[0] == 0xFF && p[1] == 0xFF && p[2] == 0xFF)) {
 				raw_x = ((u32)(p[0] & 0xF0) << 4) | p[1];
 				raw_y = ((u32)(p[0] & 0x0F) << 8) | p[2];
-				x = raw_x * ts->max_x / ILI7807S_RAW_MAX_STD;
-				y = raw_y * ts->max_y / ILI7807S_RAW_MAX_STD;
+				x = ts->trans_xy ? raw_x : (raw_x * ts->max_x / ILI7807S_RAW_MAX_STD);
+				y = ts->trans_xy ? raw_y : (raw_y * ts->max_y / ILI7807S_RAW_MAX_STD);
 				major = p[3];
 				active = true;
 			}
@@ -729,8 +744,8 @@ static irqreturn_t ili7807s_irq_handler(int irq, void *dev_id)
 			      p[2] == 0xFF && p[3] == 0xFF)) {
 				raw_x = ((u32)p[0] << 8) | p[1];
 				raw_y = ((u32)p[2] << 8) | p[3];
-				x = raw_x * ts->max_x / ILI7807S_RAW_MAX_HI;
-				y = raw_y * ts->max_y / ILI7807S_RAW_MAX_HI;
+				x = ts->trans_xy ? raw_x : (raw_x * ts->max_x / ILI7807S_RAW_MAX_HI);
+				y = ts->trans_xy ? raw_y : (raw_y * ts->max_y / ILI7807S_RAW_MAX_HI);
 				major = p[4];
 				active = true;
 			}
@@ -827,6 +842,7 @@ static int ili7807s_spi_probe(struct spi_device *spi)
 		ts->max_x = 1080;
 	if (device_property_read_u32(dev, "touchscreen-size-y", &ts->max_y) || !ts->max_y)
 		ts->max_y = 2412;
+	ts->high_res = (ts->max_x >= 2160);
 
 	ts->input = devm_input_allocate_device(dev);
 	if (!ts->input) {

@@ -98,8 +98,8 @@
 		reset-gpios = <&tlmm 105 GPIO_ACTIVE_LOW>;
 		pinctrl-0 = <&ts_int_active>, <&ts_reset_active>;
 		pinctrl-names = "default";
-		touchscreen-size-x = <1080>;
-		touchscreen-size-y = <2412>;
+		touchscreen-size-x = <4320>;
+		touchscreen-size-y = <9648>;
 		firmware-name = "tp/21075/FW_NF_ILI7807S_DSJM.img";
 	};
 };
