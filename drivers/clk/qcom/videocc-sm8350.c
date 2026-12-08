@@ -443,7 +443,7 @@ static struct gdsc mvs1c_gdsc = {
 	.pd = {
 		.name = "mvs1c_gdsc",
 	},
-	.flags = RETAIN_FF_ENABLE,
+	.flags = RETAIN_FF_ENABLE | ALWAYS_ON,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 
@@ -461,7 +461,7 @@ static struct gdsc mvs1_gdsc = {
 	.pd = {
 		.name = "mvs1_gdsc",
 	},
-	.flags = HW_CTRL_TRIGGER | RETAIN_FF_ENABLE,
+	.flags = RETAIN_FF_ENABLE | ALWAYS_ON,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 
