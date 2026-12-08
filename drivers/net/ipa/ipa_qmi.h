@@ -7,11 +7,13 @@
 #define _IPA_QMI_H_
 
 #include <linux/types.h>
+#include <linux/mutex.h>
 #include <linux/workqueue.h>
 
 #include <linux/soc/qcom/qmi.h>
 
 struct ipa;
+struct ipa_install_fltr_rule_req_msg_v01;
 
 /**
  * struct ipa_qmi - QMI state associated with an IPA
@@ -31,9 +33,14 @@ struct ipa_qmi {
 
 	/* Information used for the client handle */
 	struct sockaddr_qrtr modem_sq;
+	struct sockaddr_qrtr modem_client_sq;
 	struct work_struct init_driver_work;
 
 	/* Flags used in negotiating readiness */
+	struct mutex martini_rules_lock;
+	struct work_struct martini_notify_work;
+	u32 martini_install_status;
+	struct ipa_install_fltr_rule_req_msg_v01 *martini_rules;
 	bool initial_boot;
 	bool uc_ready;
 	bool modem_ready;

@@ -5,13 +5,24 @@
  */
 
 #include <linux/qrtr.h>
+#include <linux/of.h>
+#include <linux/dma-mapping.h>
+#include <linux/pm_runtime.h>
+#include <linux/unaligned.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
 #include "ipa.h"
 #include "ipa_mem.h"
+#include "ipa_endpoint.h"
+#include "ipa_cmd.h"
+#include "ipa_table.h"
+#include "gsi_trans.h"
 #include "ipa_modem.h"
 #include "ipa_qmi_msg.h"
+#include "martini_ipa_qmi_v01.h"
+#include "martini_ipa_qmi_ei.inc"
+#include "martini_ipa_filter_hardware.inc"
 
 /**
  * DOC: AP/Modem QMI Handshake
@@ -81,7 +92,7 @@ static void ipa_server_init_complete(struct ipa_qmi *ipa_qmi)
 {
 	struct ipa *ipa = container_of(ipa_qmi, struct ipa, qmi);
 	struct qmi_handle *qmi = &ipa_qmi->server_handle;
-	struct sockaddr_qrtr *sq = &ipa_qmi->modem_sq;
+	struct sockaddr_qrtr *sq = &ipa_qmi->modem_client_sq;
 	struct ipa_init_complete_ind ind = { };
 	int ret;
 
@@ -156,9 +167,15 @@ static void ipa_server_bye(struct qmi_handle *qmi, unsigned int node)
 
 	/* The modem client and server go away at the same time */
 	memset(&ipa_qmi->modem_sq, 0, sizeof(ipa_qmi->modem_sq));
+	memset(&ipa_qmi->modem_client_sq, 0, sizeof(ipa_qmi->modem_client_sq));
 
 	/* initial_boot doesn't change when modem reboots */
 	/* uc_ready doesn't change when modem reboots */
+	cancel_work_sync(&ipa_qmi->martini_notify_work);
+	mutex_lock(&ipa_qmi->martini_rules_lock);
+	kfree(ipa_qmi->martini_rules);
+	ipa_qmi->martini_rules = NULL;
+	mutex_unlock(&ipa_qmi->martini_rules_lock);
 	ipa_qmi->modem_ready = false;
 	ipa_qmi->indication_requested = false;
 	ipa_qmi->indication_sent = false;
@@ -184,6 +201,10 @@ static void ipa_server_indication_register(struct qmi_handle *qmi,
 
 	ipa_qmi = container_of(qmi, struct ipa_qmi, server_handle);
 	ipa = container_of(ipa_qmi, struct ipa, qmi);
+	ipa_qmi->modem_client_sq = *sq;
+	dev_info(ipa->dev, "martini_ipa_indication_peer: client=%u:%u server=%u:%u\n",
+		 sq->sq_node, sq->sq_port, ipa_qmi->modem_sq.sq_node,
+		 ipa_qmi->modem_sq.sq_port);
 
 	rsp.rsp.result = QMI_RESULT_SUCCESS_V01;
 	rsp.rsp.error = QMI_ERR_NONE_V01;
@@ -229,8 +250,119 @@ static void ipa_server_driver_init_complete(struct qmi_handle *qmi,
 	}
 }
 
-/* The server handles two request message types sent by the modem. */
+
+/* The stock MHI configuration callback accepts this informational message
+ * without programming hardware on the integrated modem platform.
+ */
+static void martini_ipa_config(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
+                               struct qmi_txn *txn, const void *decoded)
+{
+    const struct ipa_config_req_msg_v01 *req = decoded;
+    struct ipa_config_resp_msg_v01 rsp = { };
+    int ret;
+
+    rsp.resp.result = of_machine_is_compatible("oneplus,martini") ?
+                      QMI_RESULT_SUCCESS_V01 : QMI_RESULT_FAILURE_V01;
+    rsp.resp.error = rsp.resp.result ? 94 : 0; /* QMI_ERR_NOT_SUPPORTED */
+    ret = qmi_send_response(qmi, sq, txn, QMI_IPA_CONFIG_RESP_V01,
+                           QMI_IPA_CONFIG_RESP_MAX_MSG_LEN_V01,
+                           ipa3_config_resp_msg_data_v01_ei, &rsp);
+    pr_info("martini_ipa_config: peripheral=%u/%u deaggr=%u/%u frame=%u/%u reply=%d\n",
+            req->peripheral_type_valid, req->peripheral_type,
+            req->hw_deaggr_supported_valid, req->hw_deaggr_supported,
+            req->max_aggr_frame_size_valid, req->max_aggr_frame_size, ret);
+}
+
+/* As in the stock driver, acknowledge receipt after caching the rules.
+ * Hardware installation is a separate step, followed by an installed
+ * notification. This response reports receipt, not hardware completion.
+ */
+static void martini_ipa_filter_request(struct qmi_handle *qmi,
+                                      struct sockaddr_qrtr *sq,
+                                      struct qmi_txn *txn, const void *decoded)
+{
+    const struct ipa_install_fltr_rule_req_msg_v01 *req = decoded;
+    struct ipa_qmi *ipa_qmi = container_of(qmi, struct ipa_qmi, server_handle);
+    struct ipa_install_fltr_rule_req_msg_v01 *saved = NULL;
+    struct ipa_install_fltr_rule_resp_msg_v01 rsp = { };
+    u32 count = req->filter_spec_ex_list_valid ? req->filter_spec_ex_list_len :
+                                               req->filter_spec_ex2_list_len;
+    unsigned int i;
+    int ret;
+
+    if (!of_machine_is_compatible("oneplus,martini") ||
+        req->filter_spec_ex_list_valid == req->filter_spec_ex2_list_valid ||
+        count > QMI_IPA_MAX_FILTERS_V01 ||
+        (req->xlat_filter_indices_list_valid && req->xlat_filter_indices_list_len > count) ||
+        (req->ul_firewall_indices_list_valid && req->ul_firewall_indices_list_len > count)) {
+        rsp.resp.result = QMI_RESULT_FAILURE_V01;
+        rsp.resp.error = 48; /* QMI_ERR_INVALID_ARG */
+        goto reply;
+    }
+    saved = kmemdup(req, sizeof(*req), GFP_KERNEL);
+    if (!saved) {
+        rsp.resp.result = QMI_RESULT_FAILURE_V01;
+        rsp.resp.error = QMI_ERR_NO_MEMORY_V01;
+        goto reply;
+    }
+    rsp.rule_id_valid = 1;
+    rsp.rule_id_len = count;
+    for (i = 0; i < count; i++) {
+        const struct ipa_filter_spec_ex_type_v01 *rule;
+
+        /* ex2 adds an equation extension after the common rule fields. */
+        if (req->filter_spec_ex_list_valid) {
+            rule = &req->filter_spec_ex_list[i];
+            rsp.rule_id[i] = rule->rule_id;
+            pr_info("martini_ipa_rule: index=%u id=%u ip=%u action=%u route=%u mux=%u/%u eq=%#x hash=%u\n",
+                    i, rule->rule_id, rule->ip_type, rule->filter_action,
+                    rule->route_table_index, rule->is_mux_id_valid, rule->mux_id,
+                    rule->filter_rule.rule_eq_bitmap, rule->is_rule_hashable);
+        } else {
+            rsp.rule_id[i] = req->filter_spec_ex2_list[i].rule_id;
+        }
+    }
+reply:
+    ret = qmi_send_response(qmi, sq, txn, QMI_IPA_INSTALL_FILTER_RULE_RESP_V01,
+                           QMI_IPA_INSTALL_FILTER_RULE_RESP_MAX_MSG_LEN_V01,
+                           ipa3_install_fltr_rule_resp_msg_data_v01_ei, &rsp);
+    if (!ret && saved) {
+        struct ipa *ipa = container_of(ipa_qmi, struct ipa, qmi);
+        int installed;
+
+        cancel_work_sync(&ipa_qmi->martini_notify_work);
+        mutex_lock(&ipa_qmi->martini_rules_lock);
+        kfree(ipa_qmi->martini_rules);
+        ipa_qmi->martini_rules = saved;
+        installed = martini_ipa_install_rules(ipa, saved);
+        ipa_qmi->martini_install_status = installed ? 1 : 0;
+        mutex_unlock(&ipa_qmi->martini_rules_lock);
+        pr_info("martini_ipa_filter_program: ret=%d\n", installed);
+        schedule_work(&ipa_qmi->martini_notify_work);
+    } else {
+        kfree(saved);
+    }
+    pr_info("martini_ipa_filter_request: ex=%u ex2=%u count=%u result=%u error=%u reply=%d\n",
+            req->filter_spec_ex_list_valid, req->filter_spec_ex2_list_valid,
+            count, rsp.resp.result, rsp.resp.error, ret);
+}
+
+/* Modem requests handled by the AP IPA service. */
 static const struct qmi_msg_handler ipa_server_msg_handlers[] = {
+	{
+		.type = QMI_REQUEST,
+		.msg_id = QMI_IPA_CONFIG_REQ_V01,
+		.ei = ipa3_config_req_msg_data_v01_ei,
+		.decoded_size = sizeof(struct ipa_config_req_msg_v01),
+		.fn = martini_ipa_config,
+	},
+	{
+		.type = QMI_REQUEST,
+		.msg_id = QMI_IPA_INSTALL_FILTER_RULE_REQ_V01,
+		.ei = ipa3_install_fltr_rule_req_msg_data_v01_ei,
+		.decoded_size = sizeof(struct ipa_install_fltr_rule_req_msg_v01),
+		.fn = martini_ipa_filter_request,
+	},
 	{
 		.type		= QMI_REQUEST,
 		.msg_id		= IPA_QMI_INDICATION_REGISTER,
@@ -253,7 +385,14 @@ static void ipa_client_init_driver(struct qmi_handle *qmi,
 				   struct sockaddr_qrtr *sq,
 				   struct qmi_txn *txn, const void *decoded)
 {
-	txn->result = 0;	/* IPA_QMI_INIT_DRIVER request was successful */
+	const struct ipa_init_modem_driver_rsp *rsp = decoded;
+
+	pr_info("martini_ipa_init_response: result=%u error=%u ctrl=%u/%u default=%u/%u pending=%u/%u\n",
+		rsp->rsp.result, rsp->rsp.error,
+		rsp->ctrl_comm_dest_end_pt_valid, rsp->ctrl_comm_dest_end_pt,
+		rsp->default_end_pt_valid, rsp->default_end_pt,
+		rsp->modem_driver_init_pending_valid, rsp->modem_driver_init_pending);
+	txn->result = rsp->rsp.result == QMI_RESULT_SUCCESS_V01 ? 0 : -EREMOTEIO;
 	complete(&txn->completion);
 }
 
@@ -380,7 +519,7 @@ init_modem_driver_req(struct ipa_qmi *ipa_qmi)
 			req.hw_stats_quota_base_addr =
 				ipa->mem_offset + mem->offset;
 			req.hw_stats_quota_size_valid = 1;
-			req.hw_stats_quota_size = ipa->mem_offset + mem->size;
+			req.hw_stats_quota_size = mem->size;
 		}
 
 		/* If the DROP stats region is defined, include it */
@@ -390,7 +529,7 @@ init_modem_driver_req(struct ipa_qmi *ipa_qmi)
 			req.hw_stats_drop_base_addr =
 				ipa->mem_offset + mem->offset;
 			req.hw_stats_drop_size_valid = 1;
-			req.hw_stats_drop_size = ipa->mem_offset + mem->size;
+			req.hw_stats_drop_size = mem->size;
 		}
 	}
 
@@ -454,6 +593,7 @@ ipa_client_new_server(struct qmi_handle *qmi, struct qmi_service *svc)
 	ipa_qmi->modem_sq.sq_family = AF_QIPCRTR;
 	ipa_qmi->modem_sq.sq_node = svc->node;
 	ipa_qmi->modem_sq.sq_port = svc->port;
+	pr_info("martini_ipa_server_peer: node=%u port=%u\n", svc->node, svc->port);
 
 	schedule_work(&ipa_qmi->init_driver_work);
 
@@ -470,6 +610,8 @@ int ipa_qmi_setup(struct ipa *ipa)
 	struct ipa_qmi *ipa_qmi = &ipa->qmi;
 	int ret;
 
+	mutex_init(&ipa_qmi->martini_rules_lock);
+	INIT_WORK(&ipa_qmi->martini_notify_work, martini_ipa_notify_rules_work);
 	ipa_qmi->initial_boot = true;
 
 	/* The server handle is used to handle the DRIVER_INIT_COMPLETE
@@ -479,7 +621,7 @@ int ipa_qmi_setup(struct ipa *ipa)
 	 * sent over the server handle if requested.
 	 */
 	ret = qmi_handle_init(&ipa_qmi->server_handle,
-			      IPA_QMI_SERVER_MAX_RCV_SZ, &ipa_server_ops,
+			      QMI_IPA_INSTALL_FILTER_RULE_REQ_MAX_MSG_LEN_V01, &ipa_server_ops,
 			      ipa_server_msg_handlers);
 	if (ret)
 		return ret;
@@ -524,10 +666,13 @@ err_server_handle_release:
 void ipa_qmi_teardown(struct ipa *ipa)
 {
 	cancel_work_sync(&ipa->qmi.init_driver_work);
+	cancel_work_sync(&ipa->qmi.martini_notify_work);
 
 	qmi_handle_release(&ipa->qmi.client_handle);
 	memset(&ipa->qmi.client_handle, 0, sizeof(ipa->qmi.client_handle));
 
 	qmi_handle_release(&ipa->qmi.server_handle);
+	kfree(ipa->qmi.martini_rules);
+	ipa->qmi.martini_rules = NULL;
 	memset(&ipa->qmi.server_handle, 0, sizeof(ipa->qmi.server_handle));
 }
