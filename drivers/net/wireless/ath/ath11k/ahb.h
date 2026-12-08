@@ -37,6 +37,10 @@ struct ath11k_ahb {
 		unsigned int smem_bit;
 		struct qcom_smem_state *smem_state;
 	} smp2p_info;
+	struct ath11k_base *ab;
+	struct delayed_work sm7325_init_work;
+	unsigned long sm7325_init_deadline;
+	bool sm7325_deferred;
 };
 
 static inline struct ath11k_ahb *ath11k_ahb_priv(struct ath11k_base *ab)

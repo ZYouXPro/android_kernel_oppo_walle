@@ -5,6 +5,7 @@
  */
 
 #include <linux/export.h>
+#include <linux/of.h>
 #include "core.h"
 
 #include "debug.h"
@@ -148,6 +149,12 @@ err:
 int ath11k_fw_pre_init(struct ath11k_base *ab)
 {
 	int ret;
+
+	if (ab->hw_rev == ATH11K_HW_WCN6750_HW10 &&
+	    of_machine_is_compatible("qcom,sm7325")) {
+		ab->fw.api_version = 1;
+		return 0;
+	}
 
 	ret = ath11k_fw_request_firmware_api_n(ab, ATH11K_FW_API2_FILE);
 	if (ret == 0) {

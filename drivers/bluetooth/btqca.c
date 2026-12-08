@@ -5,6 +5,7 @@
  *  Copyright (c) 2015 The Linux Foundation. All rights reserved.
  */
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/firmware.h>
 #include <linux/vmalloc.h>
 
@@ -580,6 +581,11 @@ static int qca_download_firmware(struct hci_dev *hdev,
 	bt_dev_info(hdev, "QCA Downloading %s", config->fwname);
 
 	ret = request_firmware(&fw, config->fwname, &hdev->dev);
+	if (ret && of_machine_is_compatible("qcom,sm7325") &&
+	    !strncmp(config->fwname, "qca/", 4)) {
+		bt_dev_info(hdev, "QCA retrying stock path %s", config->fwname + 4);
+		ret = request_firmware(&fw, config->fwname + 4, &hdev->dev);
+	}
 	if (ret) {
 		/* For WCN6750, if mbn file is not present then check for
 		 * tlv file.
@@ -592,6 +598,8 @@ static int qca_download_firmware(struct hci_dev *hdev,
 				 "qca/msbtfw%02x.tlv", rom_ver);
 			bt_dev_info(hdev, "QCA Downloading %s", config->fwname);
 			ret = request_firmware(&fw, config->fwname, &hdev->dev);
+			if (ret && of_machine_is_compatible("qcom,sm7325"))
+				ret = request_firmware(&fw, config->fwname + 4, &hdev->dev);
 			if (ret) {
 				bt_dev_err(hdev, "QCA Failed to request file: %s (%d)",
 					   config->fwname, ret);

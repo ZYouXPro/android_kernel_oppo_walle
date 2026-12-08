@@ -773,7 +773,7 @@
 
 &remoteproc_wpss {
 	firmware-name = "wpss.mdt";
-	status = "disabled";
+	status = "okay";
 };
 
 &tlmm {
@@ -852,7 +852,7 @@
 		    <&bt_uart_sleep_txd>,
 		    <&bt_uart_sleep_rxd>;
 	pinctrl-names = "default", "sleep";
-	status = "disabled";
+	status = "okay";
 
 	bluetooth: bluetooth {
 		compatible = "qcom,wcn6750-bt";
@@ -961,5 +961,5 @@
 };
 
 &wifi {
-	status = "disabled";
+	status = "okay";
 };

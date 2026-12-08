@@ -96,6 +96,7 @@ struct ili7807s_ts {
 	u8 *fw_buf;
 	struct ili7807s_fw_block blocks[ILI7807S_BLK_MAX];
 	bool fw_ready;
+	spinlock_t irq_lock;
 	bool ice_mode;
 	bool irq_enabled;
 	bool panel_suspended;
@@ -109,13 +110,17 @@ struct ili7807s_ts {
 
 static void ili7807s_irq_set(struct ili7807s_ts *ts, bool enable)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&ts->irq_lock, flags);
 	if (enable && !ts->irq_enabled) {
 		enable_irq(ts->spi->irq);
 		ts->irq_enabled = true;
 	} else if (!enable && ts->irq_enabled) {
-		disable_irq(ts->spi->irq);
+		disable_irq_nosync(ts->spi->irq);
 		ts->irq_enabled = false;
 	}
+	spin_unlock_irqrestore(&ts->irq_lock, flags);
 }
 
 static void ili7807s_release_all_touches(struct ili7807s_ts *ts)
@@ -603,13 +608,15 @@ static void ili7807s_reload_work(struct work_struct *work)
 	struct ili7807s_ts *ts = container_of(work, struct ili7807s_ts, reload_work);
 	int ret;
 
+	ili7807s_irq_set(ts, false);
+	synchronize_irq(ts->spi->irq);
+
 	mutex_lock(&ts->lock);
 	if (ts->panel_suspended || !ts->fw_ready) {
 		mutex_unlock(&ts->lock);
 		return;
 	}
 
-	ili7807s_irq_set(ts, false);
 	ili7807s_release_all_touches(ts);
 
 	ret = ili7807s_download_iram_locked(ts);
@@ -777,9 +784,10 @@ static int ili7807s_panel_notifier_cb(struct notifier_block *nb,
 	struct ili7807s_ts *ts = container_of(nb, struct ili7807s_ts, panel_nb);
 
 	if (event == ILI7807S_PANEL_UNPREPARE) {
+		ili7807s_irq_set(ts, false);
+		synchronize_irq(ts->spi->irq);
 		mutex_lock(&ts->lock);
 		ts->panel_suspended = true;
-		ili7807s_irq_set(ts, false);
 		ili7807s_release_all_touches(ts);
 		mutex_unlock(&ts->lock);
 	} else if (event == ILI7807S_PANEL_PREPARE_DONE) {
@@ -815,6 +823,7 @@ static int ili7807s_spi_probe(struct spi_device *spi)
 	ts->spi = spi;
 	ts->dev = dev;
 	mutex_init(&ts->lock);
+	spin_lock_init(&ts->irq_lock);
 	INIT_DELAYED_WORK(&ts->fw_work, ili7807s_fw_load_work);
 	INIT_WORK(&ts->reload_work, ili7807s_reload_work);
 	spi_set_drvdata(spi, ts);

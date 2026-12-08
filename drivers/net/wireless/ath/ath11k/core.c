@@ -1990,6 +1990,42 @@ int ath11k_core_fetch_bdf(struct ath11k_base *ab, struct ath11k_board_data *bd)
 			ath11k_info(ab, "using stock Martini BDF %s\n", stock_bdf);
 			goto exit;
 		}
+	} else if (ab->hw_rev == ATH11K_HW_WCN6750_HW10 &&
+		   of_machine_is_compatible("qcom,sm7325")) {
+		u32 board_id = ab->qmi.target.board_id;
+		const char *candidates[6];
+		char c0[24], c1[24];
+		int ncand = 0, idx;
+
+		if (board_id < 0xff) {
+			snprintf(c0, sizeof(c0), "bdwlan.e%02x", board_id);
+			snprintf(c1, sizeof(c1), "bdwlan.b%02x", board_id);
+			candidates[ncand++] = c0;
+			candidates[ncand++] = c1;
+		} else if (board_id > 0xff && board_id <= 0xffff) {
+			snprintf(c0, sizeof(c0), "bdwlan%02x.e%02x",
+				 board_id >> 8, board_id & 0xff);
+			snprintf(c1, sizeof(c1), "bdwlan%02x.b%02x",
+				 board_id >> 8, board_id & 0xff);
+			candidates[ncand++] = c0;
+			candidates[ncand++] = c1;
+		}
+		candidates[ncand++] = "bdwlan.elf";
+		candidates[ncand++] = "bdwlan.bin";
+
+		for (idx = 0; idx < ncand; idx++) {
+			const struct firmware *fw = NULL;
+
+			ret = firmware_request_nowarn(&fw, candidates[idx], ab->dev);
+			if (!ret) {
+				bd->fw = fw;
+				bd->data = fw->data;
+				bd->len = fw->size;
+				ath11k_info(ab, "using stock SM7325 BDF %s (board_id=0x%x)\n",
+					    candidates[idx], board_id);
+				goto exit;
+			}
+		}
 	}
 default_bdf:
 	ret = ath11k_core_fetch_board_data_api_1(ab, bd, ATH11K_DEFAULT_BOARD_FILE);

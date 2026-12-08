@@ -11,6 +11,7 @@
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/dma-mapping.h>
+#include <linux/firmware.h>
 #include <linux/iommu.h>
 #include "ahb.h"
 #include "debug.h"
@@ -1106,6 +1107,46 @@ static int ath11k_ahb_fw_resource_deinit(struct ath11k_base *ab)
 	return 0;
 }
 
+static void ath11k_ahb_sm7325_init_work(struct work_struct *work)
+{
+	struct ath11k_ahb *ab_ahb = container_of(to_delayed_work(work),
+						 struct ath11k_ahb,
+						 sm7325_init_work);
+	struct ath11k_base *ab = ab_ahb->ab;
+	const struct firmware *fw;
+	int ret;
+
+	if (test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags))
+		return;
+
+	ret = request_firmware(&fw, "wpss.mdt", ab->dev);
+	if ((ret == -ENOENT || ret == -EAGAIN) &&
+	    time_before(jiffies, ab_ahb->sm7325_init_deadline)) {
+		schedule_delayed_work(&ab_ahb->sm7325_init_work,
+				      msecs_to_jiffies(1000));
+		return;
+	}
+	if (ret) {
+		ath11k_err(ab, "sm7325 deferred wpss.mdt check failed: %d\n", ret);
+		return;
+	}
+	release_firmware(fw);
+
+	ret = ath11k_core_init(ab);
+	if (ret) {
+		ath11k_err(ab, "sm7325 deferred core init failed: %d\n", ret);
+		return;
+	}
+
+	ret = ath11k_ahb_config_irq(ab);
+	if (ret) {
+		ath11k_err(ab, "sm7325 deferred irq config failed: %d\n", ret);
+		return;
+	}
+
+	ath11k_qmi_fwreset_from_cold_boot(ab);
+}
+
 static int ath11k_ahb_probe(struct platform_device *pdev)
 {
 	struct ath11k_base *ab;
@@ -1195,6 +1236,20 @@ static int ath11k_ahb_probe(struct platform_device *pdev)
 		goto err_ce_free;
 	}
 
+	if (hw_rev == ATH11K_HW_WCN6750_HW10 &&
+	    of_machine_is_compatible("qcom,sm7325")) {
+		struct ath11k_ahb *ab_ahb = ath11k_ahb_priv(ab);
+
+		ab_ahb->ab = ab;
+		ab_ahb->sm7325_deferred = true;
+		INIT_DELAYED_WORK(&ab_ahb->sm7325_init_work,
+				  ath11k_ahb_sm7325_init_work);
+		ab_ahb->sm7325_init_deadline = jiffies + msecs_to_jiffies(45000);
+		schedule_delayed_work(&ab_ahb->sm7325_init_work,
+				      msecs_to_jiffies(4000));
+		return 0;
+	}
+
 	ret = ath11k_core_init(ab);
 	if (ret) {
 		ath11k_err(ab, "failed to init core: %d\n", ret);
@@ -1245,6 +1300,8 @@ static void ath11k_ahb_remove_prepare(struct ath11k_base *ab)
 	}
 
 	set_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
+	if (ath11k_ahb_priv(ab)->sm7325_deferred)
+		cancel_delayed_work_sync(&ath11k_ahb_priv(ab)->sm7325_init_work);
 	cancel_work_sync(&ab->restart_work);
 	cancel_work_sync(&ab->qmi.event_work);
 }
