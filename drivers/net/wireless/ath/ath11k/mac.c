@@ -10508,6 +10508,47 @@ err:
 	return ret;
 }
 
+static bool ath11k_sm7325_read_wlan_mac(struct ath11k_base *ab, u8 *mac)
+{
+	const struct firmware *fw = NULL;
+	const char *pos;
+	char buf[256];
+	size_t n;
+	u8 tmp[ETH_ALEN];
+	int i;
+
+	if (!of_machine_is_compatible("qcom,sm7325"))
+		return false;
+	if (firmware_request_nowarn(&fw, "wlan_mac.bin", ab->dev))
+		return false;
+
+	n = min(fw->size, sizeof(buf) - 1);
+	memcpy(buf, fw->data, n);
+	buf[n] = '\0';
+	release_firmware(fw);
+
+	pos = strstr(buf, "Intf0MacAddress=");
+	if (!pos)
+		return false;
+	pos += strlen("Intf0MacAddress=");
+	if (strlen(pos) < 12)
+		return false;
+
+	for (i = 0; i < ETH_ALEN; i++) {
+		int hi = hex_to_bin(pos[i * 2]);
+		int lo = hex_to_bin(pos[i * 2 + 1]);
+
+		if (hi < 0 || lo < 0)
+			return false;
+		tmp[i] = (hi << 4) | lo;
+	}
+	if (!is_valid_ether_addr(tmp))
+		return false;
+
+	ether_addr_copy(mac, tmp);
+	return true;
+}
+
 int ath11k_mac_register(struct ath11k_base *ab)
 {
 	struct ath11k *ar;
@@ -10540,6 +10581,12 @@ int ath11k_mac_register(struct ath11k_base *ab)
 			else
 				ether_addr_copy(ar->mac_addr, mac_addr);
 			ar->mac_addr[4] += i;
+		}
+		if (!is_valid_ether_addr(ar->mac_addr)) {
+			if (!ath11k_sm7325_read_wlan_mac(ab, ar->mac_addr))
+				eth_random_addr(ar->mac_addr);
+			ether_addr_copy(ab->mac_addr, ar->mac_addr);
+			ath11k_info(ab, "using SM7325 MAC %pM\n", ar->mac_addr);
 		}
 
 		idr_init(&ar->txmgmt_idr);
