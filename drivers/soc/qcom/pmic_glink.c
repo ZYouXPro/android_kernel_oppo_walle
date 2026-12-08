@@ -328,8 +328,17 @@ static int pmic_glink_probe(struct platform_device *pdev)
 		if (ret)
 			goto out_release_ucsi_aux;
 	}
-	if (of_machine_is_compatible("qcom,sm7325"))
-		of_platform_populate(pg->dev->of_node, NULL, NULL, pg->dev);
+	if (of_machine_is_compatible("qcom,sm7325")) {
+		struct platform_device *bc_pdev;
+
+		bc_pdev = platform_device_alloc("soc:qcom,pmic_glink:qcom,battery_charger",
+						PLATFORM_DEVID_NONE);
+		if (bc_pdev) {
+			bc_pdev->dev.parent = pg->dev;
+			if (platform_device_add(bc_pdev))
+				platform_device_put(bc_pdev);
+		}
+	}
 
 	if (pg->client_mask & BIT(PMIC_GLINK_CLIENT_BATT)) {
 		ret = pmic_glink_add_aux_device(pg, &pg->ps_aux, "power-supply");

@@ -959,10 +959,6 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		battery_charger: qcom,battery_charger {
-			compatible = "qcom,sm7325-battery-charger";
-		};
-
 		connector@0 {
 			compatible = "usb-c-connector";
 			reg = <0>;

@@ -1802,19 +1802,13 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			wls_desc = &stock_descs[2];
 		}
 
-		if (of_machine_is_compatible("qcom,sm7325") && dev->parent &&
-		    dev->parent->of_node) {
-			struct device_node *bc_np;
+		if (of_machine_is_compatible("qcom,sm7325") && dev->parent) {
+			struct device *bc_dev;
 
-			bc_np = of_get_child_by_name(dev->parent->of_node,
-						     "qcom,battery_charger");
-			if (bc_np) {
-				struct platform_device *bc_pdev = of_find_device_by_node(bc_np);
-
-				of_node_put(bc_np);
-				if (bc_pdev)
-					psy_dev = &bc_pdev->dev;
-			}
+			bc_dev = device_find_child_by_name(dev->parent,
+							   "soc:qcom,pmic_glink:qcom,battery_charger");
+			if (bc_dev)
+				psy_dev = bc_dev;
 		}
 
 		battmgr->bat_psy = devm_power_supply_register(psy_dev, psy_desc, &psy_cfg);
