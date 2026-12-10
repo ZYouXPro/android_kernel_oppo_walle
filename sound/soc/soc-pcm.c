@@ -2048,6 +2048,41 @@ static int dpcm_fe_dai_hw_free(struct snd_pcm_substream *substream)
 
 	dev_dbg(fe->dev, "ASoC: hw_free FE %s\n", fe->dai_link->name);
 
+	/*
+	 * Mute playback BE DAIs before soc_pcm_hw_clean(fe) runs
+	 * snd_soc_dapm_stream_stop(fe), so RX_MACRO digital mute takes effect
+	 * before WCD937x AUX/EAR PAs and external SIA8109 speaker PA power off.
+	 */
+	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		struct snd_soc_dpcm *dpcm;
+		bool muted = false;
+
+		for_each_dpcm_be(fe, stream, dpcm) {
+			struct snd_soc_pcm_runtime *be = dpcm->be;
+			struct snd_soc_dai *dai;
+			int i;
+
+			if (!snd_soc_dpcm_can_be_update(fe, be, stream))
+				continue;
+			if (!snd_soc_dpcm_can_be_free_stop(fe, be, stream))
+				continue;
+			if (be->dpcm[stream].users > 1)
+				continue;
+
+			for_each_rtd_dais(be, i, dai) {
+				if (snd_soc_dai_stream_valid(dai, stream) &&
+				    dai->driver->ops &&
+				    dai->driver->ops->mute_stream &&
+				    !snd_soc_dai_mute_is_ctrled_at_trigger(dai)) {
+					snd_soc_dai_digital_mute(dai, 1, stream);
+					muted = true;
+				}
+			}
+		}
+		if (muted)
+			usleep_range(2000, 2500);
+	}
+
 	/* call hw_free on the frontend */
 	soc_pcm_hw_clean(fe, substream, 0);
 
@@ -2113,8 +2148,8 @@ int dpcm_be_dai_hw_params(struct snd_soc_pcm_runtime *fe, int stream)
 	return 0;
 
 unwind:
-	dev_dbg(fe->dev, "ASoC: %s() failed at %s (%d)\n",
-		__func__, be->dai_link->name, ret);
+	dev_err_ratelimited(fe->dev, "ASoC: %s() failed at %s (%d)\n",
+			    __func__, be->dai_link->name, ret);
 
 	/* disable any enabled and non active backends */
 	for_each_dpcm_be_rollback(fe, stream, dpcm) {
@@ -2511,13 +2546,19 @@ static int dpcm_fe_dai_prepare(struct snd_pcm_substream *substream)
 	dpcm_set_fe_update_state(fe, stream, SND_SOC_DPCM_UPDATE_FE);
 
 	ret = dpcm_be_dai_prepare(fe, stream);
-	if (ret < 0)
+	if (ret < 0) {
+		dev_err_ratelimited(fe->dev, "ASoC: dpcm_be_dai_prepare failed for %s: %d\n",
+				    fe->dai_link->name, ret);
 		goto out;
+	}
 
 	/* call prepare on the frontend */
 	ret = __soc_pcm_prepare(fe, substream);
-	if (ret < 0)
+	if (ret < 0) {
+		dev_err_ratelimited(fe->dev, "ASoC: __soc_pcm_prepare failed for %s: %d\n",
+				    fe->dai_link->name, ret);
 		goto out;
+	}
 
 	fe->dpcm[stream].state = SND_SOC_DPCM_STATE_PREPARE;
 
@@ -2777,8 +2818,11 @@ static int dpcm_fe_dai_open(struct snd_pcm_substream *fe_substream)
 	}
 
 	ret = dpcm_fe_dai_startup(fe_substream);
-	if (ret < 0)
+	if (ret < 0) {
+		dev_err_ratelimited(fe->dev, "ASoC: dpcm_fe_dai_startup failed for %s: %d\n",
+				    fe->dai_link->name, ret);
 		dpcm_fe_dai_cleanup(fe_substream);
+	}
 
 	dpcm_clear_pending_state(fe, stream);
 put_path:

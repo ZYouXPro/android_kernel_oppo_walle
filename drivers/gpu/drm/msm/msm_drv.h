@@ -305,6 +305,8 @@ bool msm_dsi_martini_lock_kickoff(struct msm_dsi *dsi);
 void msm_dsi_martini_unlock_kickoff(struct msm_dsi *dsi);
 bool msm_dsi_martini_frame_pending(struct drm_encoder *encoder);
 void msm_dsi_martini_frame_done(struct drm_encoder *encoder);
+void msm_dsi_seamless_vfp_update(struct msm_dsi *msm_dsi,
+				 const struct drm_display_mode *mode);
 bool msm_dsi_is_bonded_dsi(struct msm_dsi *msm_dsi);
 bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi);
 bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi);
@@ -341,6 +343,11 @@ static inline bool msm_dsi_martini_lock_kickoff(struct msm_dsi *dsi)
 }
 
 static inline void msm_dsi_martini_unlock_kickoff(struct msm_dsi *dsi)
+{
+}
+
+static inline void msm_dsi_seamless_vfp_update(struct msm_dsi *msm_dsi,
+					       const struct drm_display_mode *mode)
 {
 }
 

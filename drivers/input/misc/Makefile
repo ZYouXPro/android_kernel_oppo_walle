@@ -95,4 +95,5 @@ obj-$(CONFIG_INPUT_WM831X_ON)		+= wm831x-on.o
 obj-$(CONFIG_INPUT_XEN_KBDDEV_FRONTEND)	+= xen-kbdfront.o
 obj-$(CONFIG_INPUT_YEALINK)		+= yealink.o
 obj-$(CONFIG_INPUT_IDEAPAD_SLIDEBAR)	+= ideapad_slidebar.o
-
+obj-$(CONFIG_INPUT_OPLUS_SILEAD_FP)	+= oplus_silead_fp.o
+obj-$(CONFIG_INPUT_OPLUS_AW8697_HAPTIC)	+= oplus_aw8697/

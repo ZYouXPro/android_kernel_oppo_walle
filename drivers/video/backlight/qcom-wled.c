@@ -1115,7 +1115,7 @@ static int wled5_setup(struct wled *wled)
 	for (i = 0; i < wled->cfg.num_strings; ++i) {
 		j = wled->cfg.enabled_strings[i];
 		addr = wled->sink_addr +
-				WLED4_SINK_REG_STR_FULL_SCALE_CURR(j);
+				WLED5_SINK_REG_STR_FULL_SCALE_CURR(j);
 		rc = regmap_update_bits(wled->regmap, addr,
 					WLED4_SINK_REG_STR_FULL_SCALE_CURR_MASK,
 					wled->cfg.string_i_limit);

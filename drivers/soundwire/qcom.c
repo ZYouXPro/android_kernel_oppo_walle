@@ -203,7 +203,11 @@ struct qcom_swrm_ctrl {
 	u8 wcmd_id;
 	/* Port numbers are 1 - 14 */
 	struct qcom_swrm_port_config pconfig[QCOM_SDW_MAX_PORTS + 1];
+	unsigned int master_ch_mask[QCOM_SDW_MAX_PORTS + 1];
 	struct sdw_stream_runtime *sruntime[SWRM_MAX_DAIS];
+	struct mutex stream_lock;
+	int stream_users[SWRM_MAX_DAIS];
+	struct snd_pcm_substream *active_substreams[SWRM_MAX_DAIS][4];
 	enum sdw_slave_status status[SDW_MAX_DEVICES + 1];
 	int (*reg_read)(struct qcom_swrm_ctrl *ctrl, int reg, u32 *val);
 	int (*reg_write)(struct qcom_swrm_ctrl *ctrl, int reg, int val);
@@ -1194,6 +1198,9 @@ static int qcom_swrm_stream_alloc_ports(struct qcom_swrm_ctrl *ctrl,
 		list_for_each_entry(s_rt, &m_rt->slave_rt_list, m_rt_node) {
 			slave = s_rt->slave;
 			list_for_each_entry(p_rt, &s_rt->port_list, port_node) {
+				unsigned int m_ch_mask;
+				int k, existing = -1;
+
 				m_port = slave->m_port_map[p_rt->num];
 				/* Port numbers start from 1 - 14*/
 				if (m_port)
@@ -1207,9 +1214,26 @@ static int qcom_swrm_stream_alloc_ports(struct qcom_swrm_ctrl *ctrl,
 					goto out;
 				}
 				set_bit(pn, port_mask);
-				pconfig[nports].num = pn;
-				pconfig[nports].ch_mask = p_rt->ch_mask;
-				nports++;
+
+				m_ch_mask = p_rt->ch_mask;
+				if (direction == SNDRV_PCM_STREAM_CAPTURE &&
+				    pn <= QCOM_SDW_MAX_PORTS &&
+				    ctrl->master_ch_mask[pn])
+					m_ch_mask = ctrl->master_ch_mask[pn];
+
+				for (k = 0; k < nports; k++) {
+					if (pconfig[k].num == pn) {
+						existing = k;
+						break;
+					}
+				}
+				if (existing >= 0) {
+					pconfig[existing].ch_mask |= m_ch_mask;
+				} else {
+					pconfig[nports].num = pn;
+					pconfig[nports].ch_mask = m_ch_mask;
+					nports++;
+				}
 			}
 		}
 	}
@@ -1228,14 +1252,34 @@ static int qcom_swrm_hw_params(struct snd_pcm_substream *substream,
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
 	struct sdw_stream_runtime *sruntime = ctrl->sruntime[dai->id];
-	int ret;
+	int i, free_slot = -1, ret = 0;
 
-	ret = qcom_swrm_stream_alloc_ports(ctrl, sruntime, params,
-					   substream->stream);
-	if (ret)
-		qcom_swrm_stream_free_ports(ctrl, sruntime);
+	mutex_lock(&ctrl->stream_lock);
+	for (i = 0; i < ARRAY_SIZE(ctrl->active_substreams[dai->id]); i++) {
+		if (ctrl->active_substreams[dai->id][i] == substream) {
+			mutex_unlock(&ctrl->stream_lock);
+			return 0;
+		}
+		if (!ctrl->active_substreams[dai->id][i] && free_slot < 0)
+			free_slot = i;
+	}
 
-	return ret;
+	if (ctrl->stream_users[dai->id] == 0) {
+		ret = qcom_swrm_stream_alloc_ports(ctrl, sruntime, params,
+						   substream->stream);
+		if (ret) {
+			qcom_swrm_stream_free_ports(ctrl, sruntime);
+			mutex_unlock(&ctrl->stream_lock);
+			return ret;
+		}
+	}
+
+	if (free_slot >= 0) {
+		ctrl->active_substreams[dai->id][free_slot] = substream;
+		ctrl->stream_users[dai->id]++;
+	}
+	mutex_unlock(&ctrl->stream_lock);
+	return 0;
 }
 
 static int qcom_swrm_hw_free(struct snd_pcm_substream *substream,
@@ -1243,9 +1287,29 @@ static int qcom_swrm_hw_free(struct snd_pcm_substream *substream,
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
 	struct sdw_stream_runtime *sruntime = ctrl->sruntime[dai->id];
+	int i, found = -1;
 
-	qcom_swrm_stream_free_ports(ctrl, sruntime);
-	sdw_stream_remove_master(&ctrl->bus, sruntime);
+	mutex_lock(&ctrl->stream_lock);
+	for (i = 0; i < ARRAY_SIZE(ctrl->active_substreams[dai->id]); i++) {
+		if (ctrl->active_substreams[dai->id][i] == substream) {
+			found = i;
+			break;
+		}
+	}
+	if (found < 0) {
+		mutex_unlock(&ctrl->stream_lock);
+		return 0;
+	}
+
+	ctrl->active_substreams[dai->id][found] = NULL;
+	if (ctrl->stream_users[dai->id] > 0)
+		ctrl->stream_users[dai->id]--;
+
+	if (ctrl->stream_users[dai->id] == 0 && sruntime) {
+		qcom_swrm_stream_free_ports(ctrl, sruntime);
+		sdw_stream_remove_master(&ctrl->bus, sruntime);
+	}
+	mutex_unlock(&ctrl->stream_lock);
 
 	return 0;
 }
@@ -1296,6 +1360,27 @@ static void qcom_swrm_shutdown(struct snd_pcm_substream *substream,
 
 }
 
+static int qcom_swrm_set_channel_map(struct snd_soc_dai *dai,
+				     unsigned int tx_num,
+				     const unsigned int *tx_slot,
+				     unsigned int rx_num,
+				     const unsigned int *rx_slot)
+{
+	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dai->dev);
+	unsigned int i, limit;
+
+	if (tx_num && tx_slot) {
+		limit = min_t(unsigned int, tx_num, QCOM_SDW_MAX_PORTS + 1);
+		mutex_lock(&ctrl->port_lock);
+		memset(ctrl->master_ch_mask, 0, sizeof(ctrl->master_ch_mask));
+		for (i = 1; i < limit; i++)
+			ctrl->master_ch_mask[i] = tx_slot[i];
+		mutex_unlock(&ctrl->port_lock);
+	}
+
+	return 0;
+}
+
 static const struct snd_soc_dai_ops qcom_swrm_pdm_dai_ops = {
 	.hw_params = qcom_swrm_hw_params,
 	.hw_free = qcom_swrm_hw_free,
@@ -1303,6 +1388,7 @@ static const struct snd_soc_dai_ops qcom_swrm_pdm_dai_ops = {
 	.shutdown = qcom_swrm_shutdown,
 	.set_stream = qcom_swrm_set_sdw_stream,
 	.get_stream = qcom_swrm_get_sdw_stream,
+	.set_channel_map = qcom_swrm_set_channel_map,
 };
 
 static const struct snd_soc_component_driver qcom_swrm_dai_component = {
@@ -1333,9 +1419,11 @@ static int qcom_swrm_register_dais(struct qcom_swrm_ctrl *ctrl)
 			stream = &dais[i].capture;
 
 		stream->channels_min = 1;
-		stream->channels_max = 1;
+		stream->channels_max = 8;
 		stream->rates = SNDRV_PCM_RATE_48000;
-		stream->formats = SNDRV_PCM_FMTBIT_S16_LE;
+		stream->formats = SNDRV_PCM_FMTBIT_S16_LE |
+				  SNDRV_PCM_FMTBIT_S24_LE |
+				  SNDRV_PCM_FMTBIT_S24_3LE;
 
 		dais[i].ops = &qcom_swrm_pdm_dai_ops;
 		dais[i].id = i;
@@ -1545,6 +1633,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 	ctrl->dev = dev;
 	dev_set_drvdata(&pdev->dev, ctrl);
 	mutex_init(&ctrl->port_lock);
+	mutex_init(&ctrl->stream_lock);
 	init_completion(&ctrl->broadcast);
 	init_completion(&ctrl->enumeration);
 

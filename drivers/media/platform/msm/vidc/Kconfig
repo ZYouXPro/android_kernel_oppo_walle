@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menuconfig MSM_VIDC_V4L2
+	tristate "Qualcomm MSM V4L2 video codec driver (techpack/video)"
+	depends on VIDEO_DEV && HAS_DMA
+	select VIDEOBUF2_CORE
+	select VIDEOBUF2_V4L2
+	select QCOM_MDT_LOADER
+	help
+	  Enable Qualcomm downstream MSM V4L2 video codec driver (/dev/video32
+	  decoder and /dev/video33 encoder) compatible with vendor Codec2 HAL.

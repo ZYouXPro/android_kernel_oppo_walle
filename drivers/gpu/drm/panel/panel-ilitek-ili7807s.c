@@ -6,6 +6,7 @@
  *   - realme Q3s / realme 9 5G SE (ice, 21643, 1080x2412 @ 144Hz)
  */
 
+#include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/input/ili7807s_tddi.h>
 #include <linux/notifier.h>
@@ -38,7 +39,8 @@ int ili7807s_tddi_unregister_notifier(struct notifier_block *nb)
 EXPORT_SYMBOL_GPL(ili7807s_tddi_unregister_notifier);
 
 struct ili7807s_desc {
-	const struct drm_display_mode *mode;
+	const struct drm_display_mode *modes;
+	unsigned int num_modes;
 	u8 fr_sel;
 };
 
@@ -51,6 +53,7 @@ struct ili7807s_panel {
 	struct regulator *vddio;
 	struct regulator *lab;
 	struct regulator *ibb;
+	struct backlight_device *wled;
 };
 
 static inline struct ili7807s_panel *to_ili7807s(struct drm_panel *panel)
@@ -286,41 +289,57 @@ static int ili7807s_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
-static const struct drm_display_mode ili7807s_k9s_120hz_mode = {
-	.clock = (1080 + 120 + 20 + 116) * (2412 + 40 + 4 + 36) * 120 / 1000,
-	.hdisplay = 1080,
-	.hsync_start = 1080 + 120,
-	.hsync_end = 1080 + 120 + 20,
-	.htotal = 1080 + 120 + 20 + 116,
-	.vdisplay = 2412,
-	.vsync_start = 2412 + 40,
-	.vsync_end = 2412 + 40 + 4,
-	.vtotal = 2412 + 40 + 4 + 36,
-	.width_mm = 68,
-	.height_mm = 153,
+#define ILI7807S_MODE(clk_khz, vfp) { \
+	.clock = (clk_khz), \
+	.hdisplay = 1080, \
+	.hsync_start = 1080 + 120, \
+	.hsync_end = 1080 + 120 + 20, \
+	.htotal = 1080 + 120 + 20 + 116, \
+	.vdisplay = 2412, \
+	.vsync_start = 2412 + (vfp), \
+	.vsync_end = 2412 + (vfp) + 4, \
+	.vtotal = 2412 + (vfp) + 4 + 36, \
+	.width_mm = 68, \
+	.height_mm = 153, \
+}
+
+/*
+ * Stock K9s (21075) DFPS VFP modes: 120 / 90 / 60 / 50 / 48 / 45 / 30 Hz.
+ * All modes share the same pixel clock (399517 kHz) and horizontal/VBP/VPW
+ * timings; only VFP varies for seamless VFP dynamic refresh switching.
+ */
+#define ILI7807S_K9S_CLK_KHZ ((1080 + 120 + 20 + 116) * (2412 + 40 + 4 + 36) * 120 / 1000)
+static const struct drm_display_mode ili7807s_k9s_modes[] = {
+	ILI7807S_MODE(ILI7807S_K9S_CLK_KHZ, 40),   /* 120 Hz */
+	ILI7807S_MODE(ILI7807S_K9S_CLK_KHZ, 871),  /*  90 Hz */
+	ILI7807S_MODE(ILI7807S_K9S_CLK_KHZ, 2532), /*  60 Hz */
+	ILI7807S_MODE(ILI7807S_K9S_CLK_KHZ, 3529), /*  50 Hz */
+	ILI7807S_MODE(ILI7807S_K9S_CLK_KHZ, 3778), /*  48 Hz */
+	ILI7807S_MODE(ILI7807S_K9S_CLK_KHZ, 4193), /*  45 Hz */
+	ILI7807S_MODE(ILI7807S_K9S_CLK_KHZ, 7516), /*  30 Hz */
 };
 
-static const struct drm_display_mode ili7807s_q3s_144hz_mode = {
-	.clock = (1080 + 120 + 20 + 116) * (2412 + 40 + 4 + 36) * 144 / 1000,
-	.hdisplay = 1080,
-	.hsync_start = 1080 + 120,
-	.hsync_end = 1080 + 120 + 20,
-	.htotal = 1080 + 120 + 20 + 116,
-	.vdisplay = 2412,
-	.vsync_start = 2412 + 40,
-	.vsync_end = 2412 + 40 + 4,
-	.vtotal = 2412 + 40 + 4 + 36,
-	.width_mm = 68,
-	.height_mm = 153,
+/* Stock Q3s (21643) DFPS VFP modes: 144 / 120 / 90 / 60 / 50 / 48 / 30 Hz. */
+#define ILI7807S_Q3S_CLK_KHZ ((1080 + 120 + 20 + 116) * (2412 + 40 + 4 + 36) * 144 / 1000)
+static const struct drm_display_mode ili7807s_q3s_modes[] = {
+	ILI7807S_MODE(ILI7807S_Q3S_CLK_KHZ, 40),   /* 144 Hz */
+	ILI7807S_MODE(ILI7807S_Q3S_CLK_KHZ, 538),  /* 120 Hz */
+	ILI7807S_MODE(ILI7807S_Q3S_CLK_KHZ, 1535), /*  90 Hz */
+	ILI7807S_MODE(ILI7807S_Q3S_CLK_KHZ, 3529), /*  60 Hz */
+	ILI7807S_MODE(ILI7807S_Q3S_CLK_KHZ, 4725), /*  50 Hz */
+	ILI7807S_MODE(ILI7807S_Q3S_CLK_KHZ, 5024), /*  48 Hz */
+	ILI7807S_MODE(ILI7807S_Q3S_CLK_KHZ, 9509), /*  30 Hz */
 };
 
 static const struct ili7807s_desc ili7807s_k9s_desc = {
-	.mode = &ili7807s_k9s_120hz_mode,
+	.modes = ili7807s_k9s_modes,
+	.num_modes = ARRAY_SIZE(ili7807s_k9s_modes),
 	.fr_sel = 0x00,
 };
 
 static const struct ili7807s_desc ili7807s_q3s_desc = {
-	.mode = &ili7807s_q3s_144hz_mode,
+	.modes = ili7807s_q3s_modes,
+	.num_modes = ARRAY_SIZE(ili7807s_q3s_modes),
 	.fr_sel = 0x01,
 };
 
@@ -328,20 +347,55 @@ static int ili7807s_get_modes(struct drm_panel *panel,
 			      struct drm_connector *connector)
 {
 	struct ili7807s_panel *ctx = to_ili7807s(panel);
-	struct drm_display_mode *mode;
+	unsigned int i;
+	int count = 0;
 
-	mode = drm_mode_duplicate(connector->dev, ctx->desc->mode);
-	if (!mode)
-		return -ENOMEM;
+	for (i = 0; i < ctx->desc->num_modes; i++) {
+		struct drm_display_mode *mode;
 
-	drm_mode_set_name(mode);
-	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
-	connector->display_info.width_mm = mode->width_mm;
-	connector->display_info.height_mm = mode->height_mm;
-	drm_mode_probed_add(connector, mode);
+		mode = drm_mode_duplicate(connector->dev, &ctx->desc->modes[i]);
+		if (!mode)
+			return count ? count : -ENOMEM;
 
-	return 1;
+		drm_mode_set_name(mode);
+		mode->type = DRM_MODE_TYPE_DRIVER;
+		if (i == 0) {
+			mode->type |= DRM_MODE_TYPE_PREFERRED;
+			connector->display_info.width_mm = mode->width_mm;
+			connector->display_info.height_mm = mode->height_mm;
+		}
+		drm_mode_probed_add(connector, mode);
+		count++;
+	}
+
+	return count;
 }
+
+static int ili7807s_bl_update_status(struct backlight_device *bl)
+{
+	struct ili7807s_panel *ctx = bl_get_data(bl);
+	int level = backlight_get_brightness(bl);
+
+	if (!ctx->wled)
+		return 0;
+
+	return backlight_device_set_brightness(ctx->wled, level);
+}
+
+static int ili7807s_bl_get_brightness(struct backlight_device *bl)
+{
+	struct ili7807s_panel *ctx = bl_get_data(bl);
+
+	if (!ctx->wled)
+		return bl->props.brightness;
+
+	return ctx->wled->props.brightness;
+}
+
+static const struct backlight_ops ili7807s_bl_ops = {
+	.update_status = ili7807s_bl_update_status,
+	.get_brightness = ili7807s_bl_get_brightness,
+};
 
 static const struct drm_panel_funcs ili7807s_panel_funcs = {
 	.prepare = ili7807s_prepare,
@@ -406,8 +460,8 @@ static int ili7807s_probe(struct mipi_dsi_device *dsi)
 
 	ctx->dsc.dsc_version_major = 1;
 	ctx->dsc.dsc_version_minor = 1;
-	ctx->dsc.pic_width = ctx->desc->mode->hdisplay;
-	ctx->dsc.pic_height = ctx->desc->mode->vdisplay;
+	ctx->dsc.pic_width = ctx->desc->modes[0].hdisplay;
+	ctx->dsc.pic_height = ctx->desc->modes[0].vdisplay;
 	ctx->dsc.slice_height = 12;
 	ctx->dsc.slice_width = 540;
 	ctx->dsc.slice_count = 2;
@@ -418,9 +472,34 @@ static int ili7807s_probe(struct mipi_dsi_device *dsi)
 
 	mipi_dsi_set_drvdata(dsi, ctx);
 
-	ret = drm_panel_of_backlight(&ctx->panel);
-	if (ret)
-		return dev_err_probe(dev, ret, "Failed to get backlight\n");
+	ctx->wled = devm_of_find_backlight(dev);
+	if (IS_ERR(ctx->wled))
+		return dev_err_probe(dev, PTR_ERR(ctx->wled), "Failed to find WLED backlight\n");
+	if (ctx->wled) {
+		struct device *bl_parent = dev;
+		struct backlight_properties props = {
+			.type = BACKLIGHT_RAW,
+			.brightness = ctx->wled->props.brightness,
+			.max_brightness = ctx->wled->props.max_brightness,
+		};
+
+		/*
+		 * Register panel0-backlight under ae00000.qcom,mdss_mdp to match
+		 * stock vendor_file_contexts (vendor_sysfs_graphics) so HWC can
+		 * write brightness without SELinux denials.
+		 */
+		if (dev->parent && dev->parent->parent &&
+		    of_device_is_compatible(dev->parent->parent->of_node,
+					    "qcom,sc7280-mdss"))
+			bl_parent = dev->parent->parent;
+
+		ctx->panel.backlight = devm_backlight_device_register(
+			dev, "panel0-backlight", bl_parent, ctx,
+			&ili7807s_bl_ops, &props);
+		if (IS_ERR(ctx->panel.backlight))
+			return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
+					     "Failed to register panel0-backlight\n");
+	}
 
 	drm_panel_add(&ctx->panel);
 

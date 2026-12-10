@@ -2217,6 +2217,34 @@ void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc)
  *	(i.e. ctl flush and start) immediately.
  * @drm_enc:	encoder pointer
  */
+void dpu_encoder_seamless_vfp_update(struct drm_encoder *drm_enc,
+				     const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc;
+	struct msm_display_info *disp_info;
+	unsigned int i;
+
+	if (!drm_enc || !mode)
+		return;
+
+	dpu_enc = to_dpu_encoder_virt(drm_enc);
+	disp_info = &dpu_enc->disp_info;
+
+	if (disp_info->intf_type == INTF_DSI && !disp_info->is_cmd_mode) {
+		struct msm_drm_private *priv = drm_enc->dev->dev_private;
+		struct msm_dsi *dsi = priv->kms->dsi[disp_info->h_tile_instance[0]];
+
+		msm_dsi_seamless_vfp_update(dsi, mode);
+	}
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (phys && phys->ops.seamless_vfp_update)
+			phys->ops.seamless_vfp_update(phys, mode);
+	}
+}
+
 void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 {
 	struct dpu_encoder_virt *dpu_enc;

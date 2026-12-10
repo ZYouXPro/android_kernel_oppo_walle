@@ -20,6 +20,9 @@
 #include <linux/compiler.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/delay.h>
+#include <linux/mutex.h>
+#include <linux/workqueue.h>
 #include <linux/mm.h>
 
 #include "internal.h"
@@ -720,6 +723,83 @@ static int ramoops_parse_dt(struct platform_device *pdev,
 	return 0;
 }
 
+#define SM7325_LAST_CONSOLE_MAX 12288
+static char *sm7325_last_console_buf;
+static size_t sm7325_last_console_len;
+static DEFINE_MUTEX(sm7325_last_console_lock);
+
+static void sm7325_save_last_console(const char *src, size_t len)
+{
+	size_t copy_len;
+
+	if (!src || !len)
+		return;
+	copy_len = min_t(size_t, len, SM7325_LAST_CONSOLE_MAX);
+	src += len - copy_len;
+
+	mutex_lock(&sm7325_last_console_lock);
+	kfree(sm7325_last_console_buf);
+	sm7325_last_console_buf = kmalloc(copy_len + 1, GFP_KERNEL);
+	if (sm7325_last_console_buf) {
+		memcpy(sm7325_last_console_buf, src, copy_len);
+		sm7325_last_console_buf[copy_len] = '\0';
+		sm7325_last_console_len = copy_len;
+		pr_info("ramoops: cached %zu bytes of previous console-ramoops (total %zu)\n",
+			copy_len, len);
+	}
+	mutex_unlock(&sm7325_last_console_lock);
+}
+
+static void sm7325_ramoops_dump_workfn(struct work_struct *work)
+{
+	char line[256];
+	size_t pos = 0, lines = 0;
+
+	mutex_lock(&sm7325_last_console_lock);
+	if (!sm7325_last_console_buf || !sm7325_last_console_len) {
+		pr_info("SM7325_LAST_PANIC: no previous console-ramoops data\n");
+		mutex_unlock(&sm7325_last_console_lock);
+		return;
+	}
+
+	pr_emerg("=== SM7325_LAST_PANIC_BEGIN (bytes=%zu) ===\n",
+		 sm7325_last_console_len);
+	while (pos < sm7325_last_console_len) {
+		size_t l = 0;
+
+		while (pos < sm7325_last_console_len &&
+		       sm7325_last_console_buf[pos] != '\n' &&
+		       l < sizeof(line) - 1) {
+			unsigned char c = sm7325_last_console_buf[pos++];
+
+			if (c == '\r')
+				continue;
+			line[l++] = (c >= 0x20 && c < 0x7f) ? c : '.';
+		}
+		if (pos < sm7325_last_console_len &&
+		    sm7325_last_console_buf[pos] == '\n')
+			pos++;
+		line[l] = '\0';
+		if (l) {
+			pr_emerg("LAST_KMSG: %s\n", line);
+			if ((++lines & 7) == 0)
+				msleep(5);
+		}
+	}
+	pr_emerg("=== SM7325_LAST_PANIC_END ===\n");
+	mutex_unlock(&sm7325_last_console_lock);
+}
+
+static DECLARE_WORK(sm7325_ramoops_dump_work, sm7325_ramoops_dump_workfn);
+
+void sm7325_ramoops_schedule_dump(void);
+void sm7325_ramoops_schedule_dump(void)
+{
+	if (of_machine_is_compatible("qcom,sm7325"))
+		schedule_work(&sm7325_ramoops_dump_work);
+}
+EXPORT_SYMBOL_GPL(sm7325_ramoops_schedule_dump);
+
 static int ramoops_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -845,6 +925,12 @@ static int ramoops_probe(struct platform_device *pdev)
 			err = -ENOMEM;
 			goto fail_clear;
 		}
+	}
+
+	if (of_machine_is_compatible("qcom,sm7325") && cxt->cprz) {
+		size_t old_sz = persistent_ram_old_size(cxt->cprz);
+
+		sm7325_save_last_console(persistent_ram_old(cxt->cprz), old_sz);
 	}
 
 	err = pstore_register(&cxt->pstore);

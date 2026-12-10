@@ -518,6 +518,9 @@ struct wcd937x_sdw_priv {
 	bool port_enable[WCD937X_MAX_SWR_CH_IDS];
 	unsigned int master_channel_map[SDW_MAX_PORTS];
 	int active_ports;
+	int stream_users;
+	struct mutex stream_lock;
+	struct snd_pcm_substream *active_substreams[4];
 	int num_ports;
 	bool is_tx;
 	struct wcd937x_priv *wcd937x;

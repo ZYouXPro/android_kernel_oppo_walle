@@ -932,6 +932,21 @@ static void dpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	if (unlikely(!cstate->num_mixers))
 		return;
 
+	if (cstate->seamless_vfp_update) {
+		struct drm_encoder *encoder;
+
+		drm_for_each_encoder_mask(encoder, dev, crtc->state->encoder_mask)
+			dpu_encoder_seamless_vfp_update(encoder, &crtc->state->adjusted_mode);
+		drm_mode_copy(&crtc->mode, &crtc->state->mode);
+		drm_calc_timestamping_constants(crtc, &crtc->state->adjusted_mode);
+		dev_info_ratelimited(dev->dev,
+				     "sm7325: seamless VFP switch %ux%u@%dHz (vtotal=%u)\n",
+				     crtc->state->adjusted_mode.hdisplay,
+				     crtc->state->adjusted_mode.vdisplay,
+				     drm_mode_vrefresh(&crtc->state->adjusted_mode),
+				     crtc->state->adjusted_mode.vtotal);
+	}
+
 	/* update performance setting before crtc kickoff */
 	dpu_core_perf_crtc_update(crtc, 1);
 
@@ -1131,6 +1146,7 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+	cstate->seamless_vfp_update = false;
 
 	return &cstate->base;
 }
@@ -1470,9 +1486,43 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	return 0;
 }
 
+static bool sm7325_can_seamless_vfp_switch(
+		const struct drm_crtc_state *old_state,
+		const struct drm_crtc_state *new_state)
+{
+	const struct drm_display_mode *o = &old_state->mode;
+	const struct drm_display_mode *n = &new_state->mode;
+	u32 o_vpw, n_vpw, o_vbp, n_vbp;
+
+	if (!of_machine_is_compatible("qcom,sm7325"))
+		return false;
+	if (!new_state->mode_changed || new_state->active_changed ||
+	    new_state->connectors_changed)
+		return false;
+	if (!old_state->active || !new_state->active ||
+	    old_state->encoder_mask != new_state->encoder_mask)
+		return false;
+	if (o->clock != n->clock ||
+	    o->hdisplay != n->hdisplay ||
+	    o->hsync_start != n->hsync_start ||
+	    o->hsync_end != n->hsync_end ||
+	    o->htotal != n->htotal ||
+	    o->vdisplay != n->vdisplay)
+		return false;
+
+	o_vpw = o->vsync_end - o->vsync_start;
+	n_vpw = n->vsync_end - n->vsync_start;
+	o_vbp = o->vtotal - o->vsync_end;
+	n_vbp = n->vtotal - n->vsync_end;
+
+	return o_vpw == n_vpw && o_vbp == n_vbp && o->vtotal != n->vtotal;
+}
+
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_state *state)
 {
+	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state,
+									      crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
 									  crtc);
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
@@ -1484,6 +1534,12 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	int rc = 0;
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+
+	if (old_crtc_state && sm7325_can_seamless_vfp_switch(old_crtc_state, crtc_state)) {
+		cstate->seamless_vfp_update = true;
+		drm_mode_set_crtcinfo(&crtc_state->adjusted_mode, 0);
+		crtc_state->mode_changed = false;
+	}
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed) {

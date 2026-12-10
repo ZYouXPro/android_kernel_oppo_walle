@@ -1750,6 +1750,15 @@ void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
 	dma_cfg->num_channels = cfg->num_channels;
 	if (!cfg->active_channels_mask)
 		dma_cfg->active_channels_mask = (1 << cfg->num_channels) - 1;
+	else
+		dma_cfg->active_channels_mask = cfg->active_channels_mask;
+
+	if (port->id == AFE_PORT_ID_TX_CODEC_DMA_TX_3 ||
+	    port->id == AFE_PORT_ID_TX_CODEC_DMA_TX_4)
+		dev_info(port->afe->dev,
+			 "cdc_dma port 0x%x prepare: sr=%u ch=%u bw=%u ch_mask=0x%x\n",
+			 port->id, dma_cfg->sample_rate, dma_cfg->num_channels,
+			 dma_cfg->bit_width, dma_cfg->active_channels_mask);
 }
 EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
 /**

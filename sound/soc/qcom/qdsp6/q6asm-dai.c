@@ -30,7 +30,7 @@
 #define PLAYBACK_MIN_PERIOD_SIZE    128
 #define CAPTURE_MIN_NUM_PERIODS     2
 #define CAPTURE_MAX_NUM_PERIODS     8
-#define CAPTURE_MAX_PERIOD_SIZE     4096
+#define CAPTURE_MAX_PERIOD_SIZE     16384
 #define CAPTURE_MIN_PERIOD_SIZE     320
 #define SID_MASK_DEFAULT	0xF
 
@@ -225,6 +225,8 @@ static void event_handler(uint32_t opcode, uint32_t token,
 		}
 	case ASM_CLIENT_EVENT_DATA_READ_DONE:
 		prtd->pcm_irq_pos += prtd->pcm_count;
+		if (prtd->pcm_size && prtd->pcm_irq_pos >= prtd->pcm_size)
+			prtd->pcm_irq_pos -= prtd->pcm_size;
 		snd_pcm_period_elapsed(substream);
 		if (prtd->state == Q6ASM_STREAM_RUNNING)
 			q6asm_read(prtd->audio_client, prtd->stream_id);
@@ -317,6 +319,9 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 					runtime->rate, runtime->channels, NULL,
 					prtd->bits_per_sample);
 	} else if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+		dev_info(dev, "capture prepare: session=%d rate=%u ch=%u bps=%u periods=%u period_bytes=%u\n",
+			 prtd->session_id, runtime->rate, runtime->channels,
+			 prtd->bits_per_sample, runtime->periods, prtd->pcm_count);
 		ret = q6asm_enc_cfg_blk_pcm_format_support(prtd->audio_client,
 							   prtd->stream_id,
 							   runtime->rate,
@@ -361,8 +366,12 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 		prtd->state = Q6ASM_STREAM_STOPPED;
-		ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
-				       CMD_EOS);
+		if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+			ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
+					       CMD_PAUSE);
+		else
+			ret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
+					       CMD_EOS);
 		break;
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
@@ -453,9 +462,13 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 
 	runtime->private_data = prtd;
 
-	snd_soc_set_runtime_hwparams(substream, &q6asm_dai_hardware_playback);
-
-	runtime->dma_bytes = q6asm_dai_hardware_playback.buffer_bytes_max;
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		snd_soc_set_runtime_hwparams(substream, &q6asm_dai_hardware_playback);
+		runtime->dma_bytes = q6asm_dai_hardware_playback.buffer_bytes_max;
+	} else {
+		snd_soc_set_runtime_hwparams(substream, &q6asm_dai_hardware_capture);
+		runtime->dma_bytes = q6asm_dai_hardware_capture.buffer_bytes_max;
+	}
 
 
 	if (pdata->sid < 0)

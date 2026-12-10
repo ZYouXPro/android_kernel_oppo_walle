@@ -229,7 +229,7 @@ static int pm8008_probe(struct i2c_client *client)
 	 * The PMIC does not appear to require a post-reset delay, but wait
 	 * for a millisecond for now anyway.
 	 */
-	usleep_range(1000, 2000);
+	usleep_range(5000, 6000);
 
 	name = devm_kasprintf(dev, GFP_KERNEL, "%pOF-internal", dev->of_node);
 	if (!name)

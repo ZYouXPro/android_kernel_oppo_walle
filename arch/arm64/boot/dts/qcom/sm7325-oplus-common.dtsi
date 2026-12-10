@@ -14,8 +14,11 @@
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+#include <dt-bindings/clock/qcom,sm8350-lpass-rx-gfm.h>
+#include <dt-bindings/reset/qcom,sm8350-lpass-audio.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 
 #include "sm7325.dtsi"
 #include "pm7325.dtsi"
@@ -32,6 +35,32 @@
 		serial0 = &uart7;
 		serial1 = &uart5;
 		wifi0 = &wifi;
+	};
+
+	wcd9370: audio-codec-0 {
+		compatible = "qcom,wcd9375-codec";
+		pinctrl-0 = <&wcd_default>;
+		pinctrl-names = "default";
+		reset-gpios = <&tlmm 83 GPIO_ACTIVE_LOW>;
+
+		vdd-buck-supply = <&vreg_l17b_1p8>;
+		vdd-rxtx-supply = <&vreg_l18b_1p8>;
+		vdd-px-supply = <&vreg_l18b_1p8>;
+		vdd-mic-bias-supply = <&vreg_bob>;
+
+		qcom,micbias1-microvolt = <2700000>;
+		qcom,micbias2-microvolt = <2700000>;
+		qcom,micbias3-microvolt = <2700000>;
+		qcom,mbhc-headphone-vthreshold-microvolt = <75000>;
+		qcom,mbhc-headset-vthreshold-microvolt = <2600000>;
+		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
+		qcom,hphl-jack-type-normally-open;
+		qcom,gnd-jack-type-normally-open;
+
+		qcom,rx-device = <&wcd937x_rx>;
+		qcom,tx-device = <&wcd937x_tx>;
+
+		#sound-dai-cells = <1>;
 	};
 
 	bt_wcn6750: bt-wcn6750 {
@@ -520,6 +549,7 @@
 			regulator-min-microvolt = <1650000>;
 			regulator-max-microvolt = <3544000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
 		};
 
 		vdd_sensor_3p3:
@@ -543,6 +573,7 @@
 			regulator-min-microvolt = <2700000>;
 			regulator-max-microvolt = <3544000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-allow-set-load;
 		};
 
 		vdd_a_csi_01_0p9:
@@ -723,14 +754,164 @@
 &remoteproc_adsp {
 	firmware-name = "adsp.mdt";
 	status = "okay";
+
+	glink-edge {
+		fastrpc {
+			qcom,vmids = <22 37>;
+
+			compute-cb@5 {
+				qcom,nsessions = <5>;
+			};
+		};
+	};
+};
+
+&soc {
+	sensor_fb: sensor_fb {
+		compatible = "oplus,sensor-feedback";
+	};
+};
+
+&q6asmdai {
+	dai@3 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA4>;
+	};
+
+	dai@4 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
+	};
+
+	dai@5 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA6>;
+	};
+
+	dai@6 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA7>;
+	};
+
+	dai@7 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA8>;
+	};
+};
+
+&lpass_audiocc {
+	status = "disabled";
+};
+
+&lpass_tlmm {
+	clocks = <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+	clock-names = "core", "audio";
+};
+
+&lpass_va_macro {
+	compatible = "qcom,sm8350-lpass-va-macro";
+	/delete-property/ power-domains;
+	/delete-property/ power-domain-names;
+	clocks = <&q6afecc LPASS_CLK_ID_VA_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+	clock-names = "mclk", "macro", "dcodec";
+	clock-output-names = "fsgen";
+	qcom,dmic-sample-rate = <600000>;
+	status = "okay";
+};
+
+&lpass_rx_macro {
+	compatible = "qcom,sm8350-lpass-rx-macro";
+	/delete-property/ power-domains;
+	/delete-property/ power-domain-names;
+	clocks = <&lpass_rx_gfm LPASS_RX_GFM_MCLK>,
+		 <&lpass_rx_gfm LPASS_RX_GFM_NPL>,
+		 <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&lpass_va_macro>;
+	clock-names = "mclk", "npl", "macro", "dcodec", "fsgen";
+	clock-output-names = "mclk";
+	status = "okay";
+};
+
+&swr0 {
+	resets = <&lpass_audio_reset LPASS_AUDIO_SWR_RX_CGCR>;
+	reset-names = "swr_audio_cgcr";
+	/* Match stock Yupik/SM7325 Bolero 2.0 + WCD937x rx_frame_params_default */
+	qcom,ports-sinterval-low =	/bits/ 8 <0x03 0x1f 0x1f 0x07 0x00>;
+	qcom,ports-offset1 =		/bits/ 8 <0x00 0x00 0x0b 0x01 0x00>;
+	qcom,ports-offset2 =		/bits/ 8 <0x00 0x00 0x0b 0x00 0x00>;
+	qcom,ports-hstart =		/bits/ 8 <0xff 0x03 0xff 0xff 0xff>;
+	qcom,ports-hstop =		/bits/ 8 <0xff 0x06 0xff 0xff 0xff>;
+	qcom,ports-word-length =	/bits/ 8 <0x01 0x07 0x04 0xff 0xff>;
+	qcom,ports-block-pack-mode =	/bits/ 8 <0xff 0x00 0x01 0xff 0xff>;
+	qcom,ports-block-group-count =	/bits/ 8 <0xff 0xff 0xff 0xff 0x00>;
+	qcom,ports-lane-control =	/bits/ 8 <0x01 0x00 0x00 0x00 0x00>;
+	status = "okay";
+
+	wcd937x_rx: codec@0,4 {
+		compatible = "sdw20217010a00";
+		reg = <0 4>;
+		qcom,rx-port-mapping = <1 2 3 4 5>;
+		qcom,rx-channel-mapping = /bits/ 8 <1 2 1 1 2 1 1 2>;
+	};
+};
+
+&lpass_tx_macro {
+	compatible = "qcom,sm8350-lpass-tx-macro";
+	/delete-property/ power-domains;
+	/delete-property/ power-domain-names;
+	clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_CLK_ID_TX_CORE_NPL_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+		 <&lpass_va_macro>;
+	clock-names = "mclk", "npl", "macro", "dcodec", "fsgen";
+	clock-output-names = "mclk";
+	qcom,dmic-sample-rate = <2400000>;
+	status = "okay";
+};
+
+&swr1 {
+	resets = <&lpass_audio_reset LPASS_AUDIO_SWR_TX_CGCR>;
+	reset-names = "swr_audio_cgcr";
+	/* Match stock Yupik/SM7325 Bolero 2.0 + WCD937x tx_frame_params_wcd937x */
+	qcom,ports-sinterval-low =	/bits/ 8 <0x03 0x03 0x03>;
+	qcom,ports-offset1 =		/bits/ 8 <0x00 0x01 0x02>;
+	qcom,ports-offset2 =		/bits/ 8 <0x00 0x00 0x00>;
+	qcom,ports-word-length =	/bits/ 8 <0xff 0xff 0xff>;
+	qcom,ports-lane-control =	/bits/ 8 <0x01 0x00 0x00>;
+	status = "okay";
+
+	wcd937x_tx: codec@0,3 {
+		compatible = "sdw20217010a00";
+		reg = <0 3>;
+		/*
+		 * Match OPLUS SM7325 mixer_paths.xml TX routing:
+		 *   ADC1 (slave port 1) -> SWRM_TX2_CH1 (master port 2, ch 1 -> SWR_MIC4)
+		 *   ADC2 (slave port 2) -> SWRM_TX1_CH2 (master port 1, ch 2 -> SWR_MIC1)
+		 */
+		qcom,tx-port-mapping = <2 1 2 3>;
+		qcom,tx-channel-mapping = /bits/ 8 <1 2 3 1 2 3 3 4 1 2 3>;
+	};
 };
 
 &sound {
 	compatible = "oplus,sm7325-sndcard";
 	model = "lahaina-yupikidp-snd-card";
+	aux-devs = <&lpass_va_macro>;
+	audio-routing =
+		"IN1_HPHL", "HPHL_OUT",
+		"IN2_HPHR", "HPHR_OUT",
+		"IN3_AUX", "AUX_OUT",
+		"AMIC1", "MIC BIAS1",
+		"AMIC2", "MIC BIAS2",
+		"AMIC3", "MIC BIAS3",
+		"TX SWR_INPUT", "ADC1_OUTPUT",
+		"TX SWR_INPUT", "ADC2_OUTPUT",
+		"TX SWR_INPUT", "ADC3_OUTPUT",
+		"TX SWR_INPUT", "WCD_TX_OUTPUT";
 
 	mm1-dai-link {
 		link-name = "MultiMedia1";
+		martini,pcm-id = <0>;
 
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
@@ -739,17 +920,110 @@
 
 	mm2-dai-link {
 		link-name = "MultiMedia2";
+		martini,pcm-id = <1>;
 
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
 		};
 	};
 
-	mm3-dai-link {
-		link-name = "MultiMedia3";
+	mm4-dai-link {
+		link-name = "MultiMedia4";
+		martini,pcm-id = <7>;
 
 		cpu {
-			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		};
+	};
+
+	mm5-dai-link {
+		link-name = "MultiMedia5";
+		martini,pcm-id = <9>;
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
+		};
+	};
+
+	mm6-dai-link {
+		link-name = "MultiMedia6";
+		martini,pcm-id = <12>;
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA6>;
+		};
+	};
+
+	mm8-dai-link {
+		link-name = "MultiMedia8";
+		martini,pcm-id = <13>;
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA8>;
+		};
+	};
+
+	wcd-playback-dai-link {
+		link-name = "WCD Playback";
+
+		cpu {
+			sound-dai = <&q6afedai RX_CODEC_DMA_RX_0>;
+		};
+
+		codec {
+			sound-dai = <&wcd9370 0>, <&swr0 0>, <&lpass_rx_macro 0>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	wcd-spkr-playback-dai-link {
+		link-name = "WCD Speaker Playback";
+
+		cpu {
+			sound-dai = <&q6afedai RX_CODEC_DMA_RX_1>;
+		};
+
+		codec {
+			sound-dai = <&wcd9370 0>, <&swr0 0>, <&lpass_rx_macro 1>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	wcd-capture-dai-link {
+		link-name = "WCD Capture";
+
+		cpu {
+			sound-dai = <&q6afedai TX_CODEC_DMA_TX_3>;
+		};
+
+		codec {
+			sound-dai = <&wcd9370 1>, <&swr1 0>, <&lpass_tx_macro 0>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+	};
+
+	wcd-headset-capture-dai-link {
+		link-name = "WCD Headset Capture";
+
+		cpu {
+			sound-dai = <&q6afedai TX_CODEC_DMA_TX_4>;
+		};
+
+		codec {
+			sound-dai = <&wcd9370 1>, <&swr1 0>, <&lpass_tx_macro 1>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
 		};
 	};
 };
@@ -824,12 +1098,35 @@
 		bias-pull-down;
 	};
 
+	wcd_default: wcd-reset-n-active-state {
+		pins = "gpio83";
+		function = "gpio";
+		drive-strength = <16>;
+		output-high;
+		bias-disable;
+	};
+
 	sdc2_cd_default: sdc2-cd-default-state {
 		pins = "gpio91";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
 	};
+};
+
+&sdc2_clk {
+	drive-strength = <16>;
+	bias-disable;
+};
+
+&sdc2_cmd {
+	drive-strength = <10>;
+	bias-pull-up;
+};
+
+&sdc2_data {
+	drive-strength = <10>;
+	bias-pull-up;
 };
 
 &uart5 {
@@ -964,6 +1261,25 @@
 };
 
 &soc {
+	lpass_audio_reset: reset-controller@32a9000 {
+		compatible = "qcom,sm8350-lpass-audio-reset";
+		reg = <0x0 0x032a9000 0x0 0x1000>;
+		#reset-cells = <1>;
+	};
+
+	lpass_rx_gfm: clock-controller@33240d8 {
+		compatible = "qcom,sm8350-lpass-rx-gfm";
+		reg = <0x0 0x033240d8 0x0 0x4>;
+		#clock-cells = <1>;
+		clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+			 <&q6afecc LPASS_CLK_ID_TX_CORE_NPL_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+			 <&q6afecc LPASS_CLK_ID_RX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+			 <&q6afecc LPASS_CLK_ID_RX_CORE_NPL_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+			 <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+			 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "tx-mclk", "tx-npl", "rx-mclk", "rx-npl", "macro", "dcodec";
+	};
+
 	pmic_glink: qcom,pmic_glink {
 		compatible = "qcom,sm7325-pmic-glink",
 			     "qcom,qcm6490-pmic-glink",
@@ -992,3 +1308,6 @@
 		};
 	};
 };
+
+#include "sm7325-spectra-camera.dtsi"
+#include "sm7325-vidc.dtsi"

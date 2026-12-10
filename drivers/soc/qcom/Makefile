@@ -45,3 +45,4 @@ obj-$(CONFIG_SCSI_UFS_QCOM) += martini-hwkm-v1.o
 obj-$(CONFIG_QCOM_QFPROM_SYS) += qfprom-sys.o
 
 obj-$(CONFIG_QCOM_SMEM) += martini-rf-cable.o
+obj-$(CONFIG_QCOM_SMEM) += oplus_sm7325_sensor_devinfo.o

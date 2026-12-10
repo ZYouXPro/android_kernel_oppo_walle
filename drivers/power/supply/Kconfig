@@ -1097,4 +1097,11 @@ config FUEL_GAUGE_MM8013
 	  the state of charge, temperature, cycle count, actual and design
 	  capacity, etc.
 
+config OPLUS_SM7325_VOOC
+	bool "OPLUS SM7325 30W VOOC fast charge driver (RT5125/RK826)"
+	depends on I2C && BATTERY_QCOM_BATTMGR
+	help
+	  Say Y here to enable 30W VOOC 4.0 fast charging via RT5125/RK826
+	  ASIC on OPLUS SM7325 devices (OPPO K9s / realme Q3s).
+
 endif # POWER_SUPPLY

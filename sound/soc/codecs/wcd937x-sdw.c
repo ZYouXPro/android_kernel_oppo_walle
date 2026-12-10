@@ -990,6 +990,7 @@ static int wcd9370_probe(struct sdw_slave *pdev,
 			 wcd->is_tx ? "TX" : "RX", ret);
 
 	wcd->sdev = pdev;
+	mutex_init(&wcd->stream_lock);
 	dev_set_drvdata(dev, wcd);
 
 	pdev->prop.scp_int1_mask = SDW_SCP_INT1_IMPL_DEF |

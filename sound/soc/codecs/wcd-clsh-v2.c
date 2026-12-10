@@ -197,6 +197,8 @@ static void wcd_clsh_v3_buck_ctrl(struct snd_soc_component *component,
 			       bool enable)
 {
 	/* enable/disable buck */
+	if (!enable && ctrl->buck_users <= 0)
+		return;
 	if ((enable && (++ctrl->buck_users == 1)) ||
 	   (!enable && (--ctrl->buck_users == 0))) {
 		snd_soc_component_update_bits(component,
@@ -455,6 +457,8 @@ static void wcd_clsh_v3_flyback_ctrl(struct snd_soc_component *component,
 				  bool enable)
 {
 	/* enable/disable flyback */
+	if (!enable && ctrl->flyback_users <= 0)
+		return;
 	if ((enable && (++ctrl->flyback_users == 1)) ||
 	   (!enable && (--ctrl->flyback_users == 0))) {
 		snd_soc_component_update_bits(component,
@@ -501,8 +505,10 @@ static void wcd_clsh_v3_state_aux(struct wcd_clsh_ctrl *ctrl, int req_state,
 	} else {
 		wcd_clsh_v3_buck_ctrl(component, ctrl, mode, false);
 		wcd_clsh_v3_flyback_ctrl(component, ctrl, mode, false);
-		wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
-		wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		if (!ctrl->flyback_users)
+			wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users)
+			wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
 	}
 }
 
@@ -554,14 +560,17 @@ static void wcd_clsh_v3_state_hph_r(struct wcd_clsh_ctrl *ctrl, int req_state,
 		wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
 		wcd_clsh_v3_set_hph_mode(component, mode);
 	} else {
-		wcd_clsh_v3_set_hph_mode(component, CLS_H_NORMAL);
-
 		/* buck and flyback set to default mode and disable */
 		wcd_clsh_v3_flyback_ctrl(component, ctrl, CLS_H_NORMAL, false);
 		wcd_clsh_v3_buck_ctrl(component, ctrl, CLS_H_NORMAL, false);
-		wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
-		wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
-		wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users && !ctrl->flyback_users) {
+			wcd_clsh_v3_set_hph_mode(component, CLS_H_NORMAL);
+			wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
+		}
+		if (!ctrl->flyback_users)
+			wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users)
+			wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
 	}
 }
 
@@ -644,14 +653,17 @@ static void wcd_clsh_v3_state_hph_l(struct wcd_clsh_ctrl *ctrl, int req_state,
 		wcd_clsh_v3_buck_ctrl(component, ctrl, mode, true);
 		wcd_clsh_v3_set_hph_mode(component, mode);
 	} else {
-		wcd_clsh_v3_set_hph_mode(component, CLS_H_NORMAL);
-
 		/* set buck and flyback to Default Mode */
 		wcd_clsh_v3_flyback_ctrl(component, ctrl, CLS_H_NORMAL, false);
 		wcd_clsh_v3_buck_ctrl(component, ctrl, CLS_H_NORMAL, false);
-		wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
-		wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
-		wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users && !ctrl->flyback_users) {
+			wcd_clsh_v3_set_hph_mode(component, CLS_H_NORMAL);
+			wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
+		}
+		if (!ctrl->flyback_users)
+			wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users)
+			wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
 	}
 }
 
@@ -733,9 +745,12 @@ static void wcd_clsh_v3_state_ear(struct wcd_clsh_ctrl *ctrl, int req_state,
 		/* set buck and flyback to Default Mode */
 		wcd_clsh_v3_flyback_ctrl(component, ctrl, CLS_H_NORMAL, false);
 		wcd_clsh_v3_buck_ctrl(component, ctrl, CLS_H_NORMAL, false);
-		wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
-		wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
-		wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users && !ctrl->flyback_users)
+			wcd_clsh_v3_force_iq_ctl(component, CLS_H_NORMAL, false);
+		if (!ctrl->flyback_users)
+			wcd_clsh_v3_set_flyback_mode(component, CLS_H_NORMAL);
+		if (!ctrl->buck_users)
+			wcd_clsh_v3_set_buck_mode(component, CLS_H_NORMAL);
 	}
 }
 
@@ -848,9 +863,6 @@ int wcd_clsh_ctrl_set_state(struct wcd_clsh_ctrl *ctrl,
 {
 	struct snd_soc_component *comp = ctrl->comp;
 
-	if (nstate == ctrl->state)
-		return 0;
-
 	if (!wcd_clsh_is_state_valid(nstate)) {
 		dev_err(comp->dev, "Class-H not a valid new state:\n");
 		return -EINVAL;
@@ -858,14 +870,19 @@ int wcd_clsh_ctrl_set_state(struct wcd_clsh_ctrl *ctrl,
 
 	switch (clsh_event) {
 	case WCD_CLSH_EVENT_PRE_DAC:
+		if (ctrl->state & nstate)
+			return 0;
 		_wcd_clsh_ctrl_set_state(ctrl, nstate, CLSH_REQ_ENABLE, mode);
+		ctrl->state |= nstate;
 		break;
 	case WCD_CLSH_EVENT_POST_PA:
+		if (!(ctrl->state & nstate))
+			return 0;
 		_wcd_clsh_ctrl_set_state(ctrl, nstate, CLSH_REQ_DISABLE, mode);
+		ctrl->state &= ~nstate;
 		break;
 	}
 
-	ctrl->state = nstate;
 	ctrl->mode = mode;
 
 	return 0;

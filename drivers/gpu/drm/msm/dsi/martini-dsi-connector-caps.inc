@@ -40,22 +40,34 @@ static int martini_dsi_add_connector_caps(struct msm_dsi *dsi,
 	struct drm_dsc_config *dsc;
 	struct drm_display_mode mode = { };
 	struct drm_property *property;
-	char caps[256];
+	char caps[1024];
 	int len, ret;
 
 	bool is_sm7325 = of_machine_is_compatible("qcom,sm7325");
+	bool is_q3s = is_sm7325 && of_machine_is_compatible("realme,ice");
 
 	if ((!of_machine_is_compatible("oneplus,martini") && !is_sm7325) ||
 	    dsi->id != DSI_0 || connector->connector_type != DRM_MODE_CONNECTOR_DSI)
 		return 0;
 
-	len = scnprintf(caps, sizeof(caps),
-			"display type=primary\ndisplay config=single display\n"
-			"panel name=%s\n"
-			"panel mode=%s\nqsync support=false\ndfps support=false\n",
-			is_sm7325 ? "21075 ds ili7807s fhd tft lcd panel with dsc" :
-				    "samsung ams662zs01 fhd cmd mode dsc dsi panel",
-			msm_dsi_is_cmd_mode(dsi) ? "command" : "video");
+	if (is_sm7325) {
+		len = scnprintf(caps, sizeof(caps),
+				"display type=primary\ndisplay config=single display\n"
+				"panel name=%s\n"
+				"panel mode=%s\nqsync support=false\n"
+				"dfps support=true\nmin_fps=30\nmax_fps=%u\n"
+				"backlight type=wled\n",
+				is_q3s ? "21643 ds ili7807s fhd tft lcd panel with dsc" :
+					 "21075 ds ili7807s fhd tft lcd panel with dsc",
+				msm_dsi_is_cmd_mode(dsi) ? "command" : "video",
+				is_q3s ? 144 : 120);
+	} else {
+		len = scnprintf(caps, sizeof(caps),
+				"display type=primary\ndisplay config=single display\n"
+				"panel name=samsung ams662zs01 fhd cmd mode dsc dsi panel\n"
+				"panel mode=%s\nqsync support=false\ndfps support=false\n",
+				msm_dsi_is_cmd_mode(dsi) ? "command" : "video");
+	}
 	ret = martini_dsi_add_blob(connector, "capabilities", caps, len);
 	if (ret)
 		return ret;
@@ -63,14 +75,22 @@ static int martini_dsi_add_connector_caps(struct msm_dsi *dsi,
 	dsc = msm_dsi_get_dsc_config(dsi);
 	if (is_sm7325 && dsc && dsc->pic_width == 1080 &&
 	    dsc->pic_height == 2412) {
+		unsigned int i, num_modes = 7;
+		u32 switch_mask = (1u << num_modes) - 1;
+
 		mode.hdisplay = dsc->pic_width;
 		mode.vdisplay = dsc->pic_height;
 		drm_mode_set_name(&mode);
-		len = scnprintf(caps, sizeof(caps),
-				"mode_name=%s\nbit_clk_rate=1107000000\n"
-				"topology=sde_singlepipe_dsc\n"
-				"allowed_mode_switch=0\n",
-				mode.name);
+		len = 0;
+		for (i = 0; i < num_modes; i++) {
+			len += scnprintf(caps + len, sizeof(caps) - len,
+					 "mode_name=%s\nbit_clk_rate=%u\n"
+					 "topology=sde_singlepipe_dsc\n"
+					 "allowed_mode_switch=%u\n",
+					 mode.name,
+					 is_q3s ? 1328000000u : 1107000000u,
+					 switch_mask);
+		}
 		ret = martini_dsi_add_blob(connector, "mode_properties", caps, len);
 		if (ret)
 			return ret;

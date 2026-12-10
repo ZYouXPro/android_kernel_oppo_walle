@@ -2010,6 +2010,7 @@ static int rx_macro_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 			}
 		}
 	}
+
 	return 0;
 }
 
@@ -2605,7 +2606,7 @@ static int rx_macro_config_classh(struct snd_soc_component *component,
 				CDC_RX_RXn_CLSH_EN_MASK, 0x1);
 		break;
 	case INTERP_AUX:
-		snd_soc_component_update_bits(component,
+		snd_soc_component_write_field(component,
 				CDC_RX_RXn_RX_PATH_CFG0(rx, 2),
 				CDC_RX_RX2_DLY_Z_EN_MASK, 1);
 		snd_soc_component_write_field(component,
@@ -4336,6 +4337,7 @@ static int rx_macro_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mutex_init(&rx->mclk_lock);
+	rx->is_aux_hpf_on = 1;
 	rx->bolero2 = data->bolero2;
 	rx->swr.reset_pending = rx->bolero2;
 

@@ -20,7 +20,7 @@
 };
 
 &sdhc_2 {
-	cd-gpios = <&tlmm 91 GPIO_ACTIVE_LOW>;
+	cd-gpios = <&tlmm 91 GPIO_ACTIVE_HIGH>;
 	pinctrl-0 = <&sdc2_clk>, <&sdc2_cmd>, <&sdc2_data>, <&sdc2_cd_default>;
 	pinctrl-1 = <&sdc2_clk_sleep>, <&sdc2_cmd_sleep>, <&sdc2_data_sleep>, <&sdc2_cd_default>;
 	pinctrl-names = "default", "sleep";
@@ -28,14 +28,92 @@
 	vqmmc-supply = <&vreg_l6c_2p96>;
 	no-sdio;
 	no-mmc;
-	status = "disabled";
+	status = "okay";
+};
+
+&i2c2 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	aw8697_haptic: haptic@5a {
+		compatible = "awinic,aw8697_haptic";
+		reg = <0x5a>;
+		reset-gpios = <&tlmm 3 GPIO_ACTIVE_HIGH>;
+		irq-gpios = <&tlmm 7 GPIO_ACTIVE_HIGH>;
+		qcom,device_id = <815>;
+		qcom,aw8697_boost_voltage = /bits/ 8 <0x12>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&aw_irq_gpio_default>;
+	};
+};
+
+&i2c3 {
+	clock-frequency = <100000>;
+	status = "okay";
+
+	vooc_asic: vooc-asic@e {
+		compatible = "oplus,sm7325-vooc";
+		reg = <0x0e>;
+		oplus,rk826-addr = <0x0a>;
+
+		chargerid-switch-gpios = <&tlmm 62 GPIO_ACTIVE_HIGH>;
+		switch1-gpios = <&tlmm 2 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 63 GPIO_ACTIVE_HIGH>;
+		clock-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
+		data-gpios = <&tlmm 174 GPIO_ACTIVE_HIGH>;
+		asic-id-gpios = <&pm8350c_gpios 7 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default",
+				"reset_active", "reset_sleep",
+				"clock_active", "clock_sleep",
+				"data_active", "data_sleep",
+				"asic_id_active", "asic_id_sleep";
+		pinctrl-0 = <&vooc_chargerid_switch_default>, <&vooc_switch1_default>;
+		pinctrl-1 = <&vooc_reset_active>;
+		pinctrl-2 = <&vooc_reset_sleep>;
+		pinctrl-3 = <&vooc_clock_active>;
+		pinctrl-4 = <&vooc_clock_sleep>;
+		pinctrl-5 = <&vooc_data_active>;
+		pinctrl-6 = <&vooc_data_sleep>;
+		pinctrl-7 = <&vooc_asic_id_active>;
+		pinctrl-8 = <&vooc_asic_id_sleep>;
+	};
+};
+
+&i2c4 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	sia8109: amplifier@28 {
+		compatible = "si,sia8109";
+		reg = <0x28>;
+		reset-gpios = <&tlmm 35 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&sia8109_reset_default>;
+		pinctrl-names = "default";
+	};
+};
+
+&sound {
+	aux-devs = <&lpass_va_macro>, <&sia8109>;
+	audio-routing =
+		"IN1_HPHL", "HPHL_OUT",
+		"IN2_HPHR", "HPHR_OUT",
+		"IN3_AUX", "AUX_OUT",
+		"SIA8109 IN", "AUX",
+		"AMIC1", "MIC BIAS1",
+		"AMIC2", "MIC BIAS2",
+		"AMIC3", "MIC BIAS3",
+		"TX SWR_INPUT", "ADC1_OUTPUT",
+		"TX SWR_INPUT", "ADC2_OUTPUT",
+		"TX SWR_INPUT", "ADC3_OUTPUT",
+		"TX SWR_INPUT", "WCD_TX_OUTPUT";
 };
 
 &pm8350b {
 	pm7325b_wled: backlight@fb00 {
 		compatible = "qcom,pm7325b-wled";
 		reg = <0xfb00>, <0xfc00>;
-		label = "panel0-backlight";
+		label = "wled-backlight";
 		default-brightness = <2048>;
 		max-brightness = <4095>;
 		qcom,current-limit-microamp = <25000>;
@@ -118,5 +196,386 @@
 		function = "gpio";
 		drive-strength = <8>;
 		bias-disable;
+	};
+
+	sia8109_reset_default: sia8109-reset-default-state {
+		pins = "gpio35";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	silead_irq_default: silead-irq-default-state {
+		pins = "gpio34";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
+	vooc_chargerid_switch_default: vooc-chargerid-switch-default-state {
+		pins = "gpio62";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	vooc_switch1_default: vooc-switch1-default-state {
+		pins = "gpio2";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	vooc_reset_active: vooc-reset-active-state {
+		pins = "gpio63";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	vooc_reset_sleep: vooc-reset-sleep-state {
+		pins = "gpio63";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	vooc_clock_active: vooc-clock-active-state {
+		pins = "gpio173";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	vooc_clock_sleep: vooc-clock-sleep-state {
+		pins = "gpio173";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	vooc_data_active: vooc-data-active-state {
+		pins = "gpio174";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-down;
+	};
+
+	aw_irq_gpio_default: aw-irq-gpio-default-state {
+		pins = "gpio7";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-pull-up;
+	};
+
+	vooc_data_sleep: vooc-data-sleep-state {
+		pins = "gpio174";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+&pm8350c_gpios {
+	vooc_asic_id_active: vooc-asic-id-active-state {
+		pins = "gpio7";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		bias-pull-up;
+		input-enable;
+		power-source = <1>;
+	};
+
+	vooc_asic_id_sleep: vooc-asic-id-sleep-state {
+		pins = "gpio7";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		bias-pull-down;
+		input-enable;
+		power-source = <1>;
+	};
+};
+
+&soc {
+	oplus_fp_common {
+		compatible = "oplus,fp_common";
+		oplus,fp_gpio_num = <1>;
+
+		silead_6159 {
+			oplus,fp-id = <0>;
+			vendor-chip = <19>;
+			eng-menu = "-1,-1";
+			chip-name = "S_gsl6159";
+		};
+	};
+
+	silead_fp {
+		compatible = "sil,silead_fp";
+		qcom,qup-id = <15>;
+		avdd-supply = <&vreg_l13c_3p0>;
+		rst-gpios = <&tlmm 61 GPIO_ACTIVE_HIGH>;
+		irq-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+		spi-max-frequency = <4800000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&silead_irq_default>;
+		status = "okay";
+	};
+};
+
+/* === Camera PMIC (PM8008i), Flash LED (PM8350C/PM7325B), and MCLK pinctrls === */
+&pm8350c_gpios {
+	pm8008i_active: pm8008i-active-state {
+		pins = "gpio3";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		bias-disable;
+		power-source = <0>;
+	};
+};
+
+&i2c1 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	pm8008i: pmic@8 {
+		compatible = "qcom,pm8008";
+		reg = <0x08>;
+		reset-gpios = <&pm8350c_gpios 3 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pm8008i_active>;
+
+		vdd-l1-l2-supply = <&vreg_s8b_1p256>;
+		vdd-l3-l4-supply = <&vreg_bob>;
+		vdd-l5-supply = <&vreg_s1b_1p856>;
+		vdd-l6-supply = <&vreg_bob>;
+		vdd-l7-supply = <&vreg_bob>;
+
+		regulators {
+			pm8008i_l1: ldo1 {
+				regulator-name = "pm8008i_l1";
+				regulator-min-microvolt = <1000000>;
+				regulator-max-microvolt = <1200000>;
+			};
+
+			pm8008i_l2: ldo2 {
+				regulator-name = "pm8008i_l2";
+				regulator-min-microvolt = <944000>;
+				regulator-max-microvolt = <1200000>;
+			};
+
+			pm8008i_l3: ldo3 {
+				regulator-name = "pm8008i_l3";
+				regulator-min-microvolt = <2696000>;
+				regulator-max-microvolt = <3000000>;
+			};
+
+			pm8008i_l4: ldo4 {
+				regulator-name = "pm8008i_l4";
+				regulator-min-microvolt = <2696000>;
+				regulator-max-microvolt = <2904000>;
+			};
+
+			pm8008i_l5: ldo5 {
+				regulator-name = "pm8008i_l5";
+				regulator-min-microvolt = <1696000>;
+				regulator-max-microvolt = <1904000>;
+			};
+
+			pm8008i_l6: ldo6 {
+				regulator-name = "pm8008i_l6";
+				regulator-min-microvolt = <2696000>;
+				regulator-max-microvolt = <2904000>;
+			};
+
+			pm8008i_l7: ldo7 {
+				regulator-name = "pm8008i_l7";
+				regulator-min-microvolt = <2696000>;
+				regulator-max-microvolt = <3000000>;
+			};
+		};
+	};
+};
+
+&pm8350c_flash {
+	compatible = "qcom,pm8350c-flash-led";
+	interrupts = <0x2 0xee 0x0 IRQ_TYPE_EDGE_RISING>,
+		     <0x2 0xee 0x3 IRQ_TYPE_EDGE_RISING>,
+		     <0x2 0xee 0x4 IRQ_TYPE_EDGE_RISING>;
+	interrupt-names = "led-fault-irq",
+			  "all-ramp-down-done-irq",
+			  "all-ramp-up-done-irq";
+	qcom,thermal-derate-current = <200 500>;
+	qcom,hw-strobe-gpios = <&pm8350c_gpios 1 0>;
+	status = "okay";
+
+	pm8350c_flash0: qcom,flash_0 {
+		label = "flash";
+		qcom,led-name = "led:flash_0";
+		qcom,max-current-ma = <1500>;
+		qcom,default-led-trigger = "flash0_trigger";
+		qcom,id = <0>;
+		qcom,duration-ms = <1280>;
+		qcom,ires-ua = <12500>;
+	};
+
+	pm8350c_flash1: qcom,flash_1 {
+		label = "flash";
+		qcom,led-name = "led:flash_1";
+		qcom,max-current-ma = <1500>;
+		qcom,default-led-trigger = "flash1_trigger";
+		qcom,id = <1>;
+		qcom,duration-ms = <1280>;
+		qcom,ires-ua = <12500>;
+	};
+
+	pm8350c_flash2: qcom,flash_2 {
+		label = "flash";
+		qcom,led-name = "led:flash_2";
+		qcom,max-current-ma = <1500>;
+		qcom,default-led-trigger = "flash2_trigger";
+		qcom,id = <2>;
+		qcom,duration-ms = <1280>;
+		qcom,ires-ua = <12500>;
+	};
+
+	pm8350c_flash3: qcom,flash_3 {
+		label = "flash";
+		qcom,led-name = "led:flash_3";
+		qcom,max-current-ma = <1500>;
+		qcom,default-led-trigger = "flash3_trigger";
+		qcom,id = <3>;
+		qcom,duration-ms = <1280>;
+		qcom,ires-ua = <12500>;
+	};
+
+	pm8350c_torch0: qcom,torch_0 {
+		label = "torch";
+		qcom,led-name = "led:torch_0";
+		qcom,max-current-ma = <500>;
+		qcom,default-led-trigger = "torch0_trigger";
+		qcom,id = <0>;
+		qcom,ires-ua = <12500>;
+	};
+
+	pm8350c_torch1: qcom,torch_1 {
+		label = "torch";
+		qcom,led-name = "led:torch_1";
+		qcom,max-current-ma = <500>;
+		qcom,default-led-trigger = "torch1_trigger";
+		qcom,id = <1>;
+		qcom,ires-ua = <12500>;
+	};
+
+	pm8350c_torch2: qcom,torch_2 {
+		label = "torch";
+		qcom,led-name = "led:torch_2";
+		qcom,max-current-ma = <500>;
+		qcom,default-led-trigger = "torch2_trigger";
+		qcom,id = <2>;
+		qcom,ires-ua = <12500>;
+	};
+
+	pm8350c_torch3: qcom,torch_3 {
+		label = "torch";
+		qcom,led-name = "led:torch_3";
+		qcom,max-current-ma = <500>;
+		qcom,default-led-trigger = "torch3_trigger";
+		qcom,id = <3>;
+		qcom,ires-ua = <12500>;
+	};
+
+	pm8350c_switch0: qcom,led_switch_0 {
+		label = "switch";
+		qcom,led-name = "led:switch_0";
+		qcom,default-led-trigger = "switch0_trigger";
+		qcom,led-mask = <9>;
+		qcom,symmetry-en;
+	};
+
+	pm8350c_switch1: qcom,led_switch_1 {
+		label = "switch";
+		qcom,led-name = "led:switch_1";
+		qcom,default-led-trigger = "switch1_trigger";
+		qcom,led-mask = <6>;
+		qcom,symmetry-en;
+	};
+
+	pm8350c_switch2: qcom,led_switch_2 {
+		label = "switch";
+		qcom,led-name = "led:switch_2";
+		qcom,default-led-trigger = "switch2_trigger";
+		qcom,led-mask = <15>;
+		qcom,symmetry-en;
+	};
+};
+
+&tlmm {
+	cam_sensor_mclk0_active: cam-sensor-mclk0-active-state {
+		pins = "gpio64";
+		function = "cam_mclk";
+		bias-disable;
+		drive-strength = <6>;
+	};
+
+	cam_sensor_mclk0_suspend: cam-sensor-mclk0-suspend-state {
+		pins = "gpio64";
+		function = "cam_mclk";
+		bias-pull-down;
+		drive-strength = <6>;
+	};
+
+	cam_sensor_mclk1_active: cam-sensor-mclk1-active-state {
+		pins = "gpio65";
+		function = "cam_mclk";
+		bias-disable;
+		drive-strength = <6>;
+	};
+
+	cam_sensor_mclk1_suspend: cam-sensor-mclk1-suspend-state {
+		pins = "gpio65";
+		function = "cam_mclk";
+		bias-pull-down;
+		drive-strength = <6>;
+	};
+
+	cam_sensor_mclk2_active: cam-sensor-mclk2-active-state {
+		pins = "gpio66";
+		function = "cam_mclk";
+		bias-disable;
+		drive-strength = <6>;
+	};
+
+	cam_sensor_mclk2_suspend: cam-sensor-mclk2-suspend-state {
+		pins = "gpio66";
+		function = "cam_mclk";
+		bias-pull-down;
+		drive-strength = <6>;
+	};
+
+	cam_sensor_mclk3_active: cam-sensor-mclk3-active-state {
+		pins = "gpio67";
+		function = "cam_mclk";
+		bias-disable;
+		drive-strength = <6>;
+	};
+
+	cam_sensor_mclk3_suspend: cam-sensor-mclk3-suspend-state {
+		pins = "gpio67";
+		function = "cam_mclk";
+		bias-pull-down;
+		drive-strength = <6>;
+	};
+
+	cam_sensor_mclk4_active: cam-sensor-mclk4-active-state {
+		pins = "gpio68";
+		function = "cam_mclk";
+		bias-disable;
+		drive-strength = <6>;
+	};
+
+	cam_sensor_mclk4_suspend: cam-sensor-mclk4-suspend-state {
+		pins = "gpio68";
+		function = "cam_mclk";
+		bias-pull-down;
+		drive-strength = <6>;
 	};
 };

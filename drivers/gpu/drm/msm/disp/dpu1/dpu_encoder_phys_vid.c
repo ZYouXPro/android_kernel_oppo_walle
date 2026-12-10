@@ -734,6 +734,25 @@ static int dpu_encoder_phys_vid_get_frame_count(
 	return s.frame_count;
 }
 
+static void dpu_encoder_phys_vid_seamless_vfp_update(
+		struct dpu_encoder_phys *phys_enc,
+		const struct drm_display_mode *mode)
+{
+	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+
+	if (!phys_enc || !mode || !ctl || !phys_enc->hw_intf)
+		return;
+
+	drm_mode_copy(&phys_enc->cached_mode, mode);
+	dpu_encoder_phys_vid_setup_timing_engine(phys_enc);
+
+	if (dpu_encoder_phys_vid_needs_single_flush(phys_enc) &&
+	    !dpu_encoder_phys_vid_is_master(phys_enc))
+		return;
+
+	ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
+}
+
 static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 {
 	ops->is_master = dpu_encoder_phys_vid_is_master;
@@ -750,6 +769,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
 	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;
 	ops->get_frame_count = dpu_encoder_phys_vid_get_frame_count;
+	ops->seamless_vfp_update = dpu_encoder_phys_vid_seamless_vfp_update;
 }
 
 /**

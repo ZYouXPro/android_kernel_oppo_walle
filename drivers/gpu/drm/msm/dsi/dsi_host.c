@@ -2923,6 +2923,42 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 	return 0;
 }
 
+#define DSI_REG_TIMING_DB_MODE 0x01e8
+
+void msm_dsi_host_seamless_vfp_update(struct mipi_dsi_host *host,
+				      const struct drm_display_mode *mode)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	u32 total, new_total;
+
+	if (!msm_host || !mode || !(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
+		return;
+
+	if (!READ_ONCE(msm_host->power_on))
+		return;
+
+	msm_dsi_host_set_display_mode(host, mode);
+
+	/*
+	 * Enable hardware timing double-buffer so the new V_TOTAL latches cleanly
+	 * on the next VSYNC boundary while keeping compressed H_TOTAL intact.
+	 */
+	dsi_write(msm_host, DSI_REG_TIMING_DB_MODE, 0x1);
+	total = dsi_read(msm_host, REG_DSI_TOTAL);
+	new_total = (total & 0xffffu) | DSI_TOTAL_V_TOTAL(mode->vtotal - 1);
+	dsi_write(msm_host, REG_DSI_TOTAL, new_total);
+	wmb();
+}
+
+void msm_dsi_seamless_vfp_update(struct msm_dsi *msm_dsi,
+				 const struct drm_display_mode *mode)
+{
+	if (!msm_dsi || !msm_dsi->host)
+		return;
+
+	msm_dsi_host_seamless_vfp_update(msm_dsi->host, mode);
+}
+
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode)
 {

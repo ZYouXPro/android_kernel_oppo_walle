@@ -1036,11 +1036,18 @@ out:
 	spin_unlock_irqrestore(&cons->lock, flags);
 }
 
+#ifdef CONFIG_PSTORE_RAM
+extern void sm7325_ramoops_schedule_dump(void);
+#else
+static inline void sm7325_ramoops_schedule_dump(void) {}
+#endif
+
 void gserial_console_dtr(struct gserial *gser, bool asserted)
 {
 	struct gs_console *cons;
 	struct gs_port *port;
 	unsigned long flags;
+	bool dump_ramoops = false;
 
 	spin_lock_irqsave(&serial_port_lock, flags);
 	port = gser->ioport;
@@ -1057,6 +1064,7 @@ void gserial_console_dtr(struct gserial *gser, bool asserted)
 			cons->seq = 0;
 			cons->session++;
 			mod_delayed_work(system_wq, &cons->work, 0);
+			dump_ramoops = true;
 		}
 	}
 	spin_unlock(&cons->lock);
@@ -1064,6 +1072,8 @@ unlock_port:
 	spin_unlock(&port->port_lock);
 out:
 	spin_unlock_irqrestore(&serial_port_lock, flags);
+	if (dump_ramoops)
+		sm7325_ramoops_schedule_dump();
 }
 EXPORT_SYMBOL_GPL(gserial_console_dtr);
 

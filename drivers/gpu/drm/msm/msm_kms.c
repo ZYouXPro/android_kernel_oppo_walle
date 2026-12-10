@@ -373,6 +373,8 @@ void msm_kms_shutdown(struct platform_device *pdev)
 	 * msm_drm_init, drm_dev->registered is used as an indicator that the
 	 * shutdown will be successful.
 	 */
+	if (of_machine_is_compatible("qcom,sm7325") && system_state == SYSTEM_RESTART)
+		return;
 	if (drm && drm->registered && priv->kms)
 		drm_atomic_helper_shutdown(drm);
 }

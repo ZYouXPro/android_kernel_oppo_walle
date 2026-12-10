@@ -131,6 +131,7 @@
 	{ mix_name, "TX_CODEC_DMA_TX_3", "TX_CODEC_DMA_TX_3"},	\
 	{ mix_name, "TX_CDC_DMA_TX_3", "TX_CODEC_DMA_TX_3"},	\
 	{ mix_name, "TX_CODEC_DMA_TX_4", "TX_CODEC_DMA_TX_4"},	\
+	{ mix_name, "TX_CDC_DMA_TX_4", "TX_CODEC_DMA_TX_4"},	\
 	{ mix_name, "TX_CODEC_DMA_TX_5", "TX_CODEC_DMA_TX_5"}
 
 #define Q6ROUTING_TX_MIXERS(id)						\
@@ -332,13 +333,20 @@
 	SOC_SINGLE_EXT("TX_CODEC_DMA_TX_4", TX_CODEC_DMA_TX_4,		\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("TX_CDC_DMA_TX_4", TX_CODEC_DMA_TX_4,		\
+		id, 1, 0, msm_routing_get_audio_mixer,			\
+		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("TX_CODEC_DMA_TX_5", TX_CODEC_DMA_TX_5,		\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
 		msm_routing_put_audio_mixer),
 
+#define MAX_ACTIVE_BE_PORTS 4
+
 struct session_data {
 	int state;
 	int port_id;
+	int active_ports[MAX_ACTIVE_BE_PORTS];
+	int num_active_ports;
 	int path_type;
 	int app_type;
 	int acdb_id;
@@ -348,8 +356,9 @@ struct session_data {
 	int perf_mode;
 	int numcopps;
 	int fedai_id;
-	unsigned long copp_map;
-	struct q6copp *copps[MAX_COPPS_PER_PORT];
+	int copp_port_ids[MAX_ACTIVE_BE_PORTS];
+	int copp_ids[MAX_ACTIVE_BE_PORTS];
+	struct q6copp *copps[MAX_ACTIVE_BE_PORTS];
 };
 
 struct msm_routing_data {
@@ -377,7 +386,6 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	int j, topology, num_copps = 0;
 	struct route_payload payload;
 	struct q6copp *copp;
-	int copp_idx;
 	struct session_data *session, *pdata;
 
 	if (!routing_data) {
@@ -386,55 +394,80 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	}
 
 	session = &routing_data->sessions[stream_id - 1];
-	if (session->port_id < 0) {
+	if (session->port_id < 0 && session->num_active_ports <= 0) {
 		dev_err(routing_data->dev, "Routing not setup for MultiMedia%d Session\n",
-			session->fedai_id);
+			fedai_id);
 		return -EINVAL;
 	}
 
-	pdata = &routing_data->port_data[session->port_id];
-
 	mutex_lock(&routing_data->lock);
-	session->fedai_id = fedai_id;
+	/* Close any stale COPPs if re-opened without an intervening close */
+	for (j = 0; j < session->numcopps; j++) {
+		if (session->copps[j]) {
+			q6adm_close(routing_data->dev, session->copps[j]);
+			session->copps[j] = NULL;
+		}
+	}
+	session->numcopps = 0;
 
-	session->path_type = pdata->path_type;
-	session->sample_rate = pdata->sample_rate;
-	session->channels = pdata->channels;
-	session->bits_per_sample = pdata->bits_per_sample;
-	if (session->port_id == SLIMBUS_7_RX && q6afe_bt_a2dp_is_configured()) {
-		session->sample_rate = q6afe_bt_a2dp_get_sample_rate(pdata->sample_rate);
-		session->channels = q6afe_bt_a2dp_get_in_channels();
-		session->bits_per_sample = q6afe_bt_a2dp_get_in_bit_width();
+	session->fedai_id = fedai_id;
+	memset(&payload, 0, sizeof(payload));
+	topology = NULL_COPP_TOPOLOGY;
+	{
+		int nports = session->num_active_ports > 0 ? session->num_active_ports : 1;
+		int p_idx;
+
+		if (nports > MAX_ACTIVE_BE_PORTS)
+			nports = MAX_ACTIVE_BE_PORTS;
+
+		for (p_idx = 0; p_idx < nports; p_idx++) {
+			int pid = session->num_active_ports > 0 ?
+				  session->active_ports[p_idx] : session->port_id;
+			int sr, ch, bps;
+
+			pdata = &routing_data->port_data[pid];
+			session->path_type = pdata->path_type;
+			sr = pdata->sample_rate;
+			ch = pdata->channels;
+			bps = pdata->bits_per_sample;
+			if (pid == SLIMBUS_7_RX && q6afe_bt_a2dp_is_configured()) {
+				sr = q6afe_bt_a2dp_get_sample_rate(pdata->sample_rate);
+				ch = q6afe_bt_a2dp_get_in_channels();
+				bps = q6afe_bt_a2dp_get_in_bit_width();
+			}
+			session->sample_rate = sr;
+			session->channels = ch;
+			session->bits_per_sample = bps;
+
+			copp = q6adm_open(routing_data->dev, pid,
+					  pdata->path_type, sr,
+					  ch, topology, perf_mode,
+					  bps, 0, 0);
+			if (IS_ERR_OR_NULL(copp)) {
+				dev_err(routing_data->dev,
+					"q6adm_open failed port=%d sr=%d ch=%d bps=%d\n",
+					pid, sr, ch, bps);
+				continue;
+			}
+			session->copps[num_copps] = copp;
+			session->copp_port_ids[num_copps] = pid;
+			session->copp_ids[num_copps] = q6adm_get_copp_id(copp);
+			payload.port_id[num_copps] = pid;
+			payload.copp_idx[num_copps] = session->copp_ids[num_copps];
+			num_copps++;
+		}
 	}
 
-	payload.num_copps = 0; /* only RX needs to use payload */
-	topology = NULL_COPP_TOPOLOGY;
-	copp = q6adm_open(routing_data->dev, session->port_id,
-			      session->path_type, session->sample_rate,
-			      session->channels, topology, perf_mode,
-			      session->bits_per_sample, 0, 0);
-
-	if (IS_ERR_OR_NULL(copp)) {
+	session->numcopps = num_copps;
+	if (!num_copps) {
 		mutex_unlock(&routing_data->lock);
 		return -EINVAL;
 	}
 
-	copp_idx = q6adm_get_copp_id(copp);
-	set_bit(copp_idx, &session->copp_map);
-	session->copps[copp_idx] = copp;
-
-	for_each_set_bit(j, &session->copp_map, MAX_COPPS_PER_PORT) {
-		payload.port_id[num_copps] = session->port_id;
-		payload.copp_idx[num_copps] = j;
-		num_copps++;
-	}
-
-	if (num_copps) {
-		payload.num_copps = num_copps;
-		payload.session_id = stream_id;
-		q6adm_matrix_map(routing_data->dev, session->path_type,
-				 payload, perf_mode);
-	}
+	payload.num_copps = num_copps;
+	payload.session_id = stream_id;
+	q6adm_matrix_map(routing_data->dev, session->path_type,
+			 payload, perf_mode);
 	mutex_unlock(&routing_data->lock);
 
 	return 0;
@@ -467,19 +500,26 @@ void q6routing_stream_close(int fedai_id, int stream_type)
 	struct session_data *session;
 	int idx;
 
-	session = get_session_from_id(routing_data, fedai_id);
-	if (!session)
+	if (!routing_data)
 		return;
 
-	for_each_set_bit(idx, &session->copp_map, MAX_COPPS_PER_PORT) {
+	mutex_lock(&routing_data->lock);
+	session = get_session_from_id(routing_data, fedai_id);
+	if (!session) {
+		mutex_unlock(&routing_data->lock);
+		return;
+	}
+
+	for (idx = 0; idx < session->numcopps; idx++) {
 		if (session->copps[idx]) {
 			q6adm_close(routing_data->dev, session->copps[idx]);
 			session->copps[idx] = NULL;
 		}
 	}
 
+	session->numcopps = 0;
 	session->fedai_id = -1;
-	session->copp_map = 0;
+	mutex_unlock(&routing_data->lock);
 }
 EXPORT_SYMBOL_GPL(q6routing_stream_close);
 
@@ -495,10 +535,17 @@ static int msm_routing_get_audio_mixer(struct snd_kcontrol *kcontrol,
 	struct msm_routing_data *priv = dev_get_drvdata(c->dev);
 	struct session_data *session = &priv->sessions[session_id];
 
-	if (session->port_id == mc->reg)
-		ucontrol->value.integer.value[0] = 1;
-	else
-		ucontrol->value.integer.value[0] = 0;
+	{
+		int i, found = 0;
+
+		for (i = 0; i < session->num_active_ports; i++) {
+			if (session->active_ports[i] == mc->reg) {
+				found = 1;
+				break;
+			}
+		}
+		ucontrol->value.integer.value[0] = found;
+	}
 
 	return 0;
 }
@@ -516,18 +563,30 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 	int be_id = mc->reg;
 	int session_id = mc->shift;
 	struct session_data *session = &data->sessions[session_id];
+	int i, found = -1;
+
+	for (i = 0; i < session->num_active_ports; i++) {
+		if (session->active_ports[i] == be_id) {
+			found = i;
+			break;
+		}
+	}
 
 	if (ucontrol->value.integer.value[0]) {
-		if (session->port_id == be_id)
+		if (found >= 0)
 			return 0;
-
+		if (session->num_active_ports < MAX_ACTIVE_BE_PORTS)
+			session->active_ports[session->num_active_ports++] = be_id;
 		session->port_id = be_id;
 		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 1, update);
 	} else {
-		if (session->port_id == -1 || session->port_id != be_id)
+		if (found < 0)
 			return 0;
-
-		session->port_id = -1;
+		for (i = found; i + 1 < session->num_active_ports; i++)
+			session->active_ports[i] = session->active_ports[i + 1];
+		session->num_active_ports--;
+		session->port_id = session->num_active_ports > 0 ?
+				   session->active_ports[session->num_active_ports - 1] : -1;
 		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 0, update);
 	}
 
@@ -712,6 +771,12 @@ static const struct snd_kcontrol_new rx_codec_dma_rx_0_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(RX_CODEC_DMA_RX_0) };
 
 static const struct snd_kcontrol_new rx_codec_dma_rx_1_mixer_controls[] = {
+	Q6ROUTING_RX_MIXERS(RX_CODEC_DMA_RX_1) };
+
+static const struct snd_kcontrol_new rx_cdc_dma_rx_0_mixer_controls[] = {
+	Q6ROUTING_RX_MIXERS(RX_CODEC_DMA_RX_0) };
+
+static const struct snd_kcontrol_new rx_cdc_dma_rx_1_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(RX_CODEC_DMA_RX_1) };
 
 static const struct snd_kcontrol_new rx_codec_dma_rx_2_mixer_controls[] = {
@@ -943,6 +1008,12 @@ static const struct snd_soc_dapm_widget msm_qdsp6_widgets[] = {
 	SND_SOC_DAPM_MIXER("RX_CODEC_DMA_RX_1 Audio Mixer", SND_SOC_NOPM, 0, 0,
 		rx_codec_dma_rx_1_mixer_controls,
 		ARRAY_SIZE(rx_codec_dma_rx_1_mixer_controls)),
+	SND_SOC_DAPM_MIXER("RX_CDC_DMA_RX_0 Audio Mixer", SND_SOC_NOPM, 0, 0,
+		rx_cdc_dma_rx_0_mixer_controls,
+		ARRAY_SIZE(rx_cdc_dma_rx_0_mixer_controls)),
+	SND_SOC_DAPM_MIXER("RX_CDC_DMA_RX_1 Audio Mixer", SND_SOC_NOPM, 0, 0,
+		rx_cdc_dma_rx_1_mixer_controls,
+		ARRAY_SIZE(rx_cdc_dma_rx_1_mixer_controls)),
 	SND_SOC_DAPM_MIXER("RX_CODEC_DMA_RX_2 Audio Mixer", SND_SOC_NOPM, 0, 0,
 		rx_codec_dma_rx_2_mixer_controls,
 		ARRAY_SIZE(rx_codec_dma_rx_2_mixer_controls)),
@@ -1051,6 +1122,8 @@ static const struct snd_soc_dapm_route intercon[] = {
 	Q6ROUTING_RX_DAPM_ROUTE("WSA_CODEC_DMA_RX_1 Audio Mixer", "WSA_CODEC_DMA_RX_1"),
 	Q6ROUTING_RX_DAPM_ROUTE("RX_CODEC_DMA_RX_0 Audio Mixer", "RX_CODEC_DMA_RX_0"),
 	Q6ROUTING_RX_DAPM_ROUTE("RX_CODEC_DMA_RX_1 Audio Mixer", "RX_CODEC_DMA_RX_1"),
+	Q6ROUTING_RX_DAPM_ROUTE("RX_CDC_DMA_RX_0 Audio Mixer", "RX_CODEC_DMA_RX_0"),
+	Q6ROUTING_RX_DAPM_ROUTE("RX_CDC_DMA_RX_1 Audio Mixer", "RX_CODEC_DMA_RX_1"),
 	Q6ROUTING_RX_DAPM_ROUTE("RX_CODEC_DMA_RX_2 Audio Mixer", "RX_CODEC_DMA_RX_2"),
 	Q6ROUTING_RX_DAPM_ROUTE("RX_CODEC_DMA_RX_3 Audio Mixer", "RX_CODEC_DMA_RX_3"),
 	Q6ROUTING_RX_DAPM_ROUTE("RX_CODEC_DMA_RX_4 Audio Mixer", "RX_CODEC_DMA_RX_4"),

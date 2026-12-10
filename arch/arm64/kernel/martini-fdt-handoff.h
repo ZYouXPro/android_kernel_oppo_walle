@@ -298,8 +298,15 @@ static int __init __maybe_unused martini_use_stock_device_names(void *dst)
 {
 	int ret = martini_rename_node(dst, "/soc@0/usb@a6f8800/usb@a600000",
 				      "/soc@0/usb@a6f8800/dwc3@a600000");
+	if (ret)
+		return ret;
 
-	return ret ? ret : martini_rename_node(dst, "/soc@0", "/soc");
+	ret = martini_rename_node(dst, "/soc@0/mmc@8804000",
+				  "/soc@0/sdhci@8804000");
+	if (ret && ret != -FDT_ERR_NOTFOUND)
+		return ret;
+
+	return martini_rename_node(dst, "/soc@0", "/soc");
 }
 
 #endif
@@ -809,6 +816,127 @@ static int __init __maybe_unused sm7325_add_hwkm_storage(void *dst, const void *
 	return ret;
 }
 
+static bool __init sm7325_str_contains_ci(const char *hay, const char *needle)
+{
+	size_t nlen = strlen(needle);
+	size_t i;
+
+	if (!hay || !nlen)
+		return false;
+	for (; *hay; hay++) {
+		for (i = 0; i < nlen; i++) {
+			char a = hay[i];
+			char b = needle[i];
+			if (!a)
+				return false;
+			if (a >= 'A' && a <= 'Z')
+				a += 'a' - 'A';
+			if (b >= 'A' && b <= 'Z')
+				b += 'a' - 'A';
+			if (a != b)
+				break;
+		}
+		if (i == nlen)
+			return true;
+	}
+	return false;
+}
+
+static void __init sm7325_append_hex32(char *buf, size_t cap, size_t *pos, u32 val)
+{
+	static const char hex[] = "0123456789abcdef";
+	int shift;
+	bool started = false;
+
+	if (*pos + 11 >= cap)
+		return;
+	buf[(*pos)++] = '0';
+	buf[(*pos)++] = 'x';
+	for (shift = 28; shift >= 0; shift -= 4) {
+		u8 d = (val >> shift) & 0xf;
+		if (d || started || shift == 0) {
+			buf[(*pos)++] = hex[d];
+			started = true;
+		}
+	}
+}
+
+static void __init sm7325_append_str(char *buf, size_t cap, size_t *pos, const char *str)
+{
+	while (str && *str && *pos + 1 < cap)
+		buf[(*pos)++] = *str++;
+}
+
+static void __init sm7325_record_stock_peripherals(void *dst, const void *stock)
+{
+	static const char *const keys[] = {
+		"rk826", "rt5125", "vooc", "fastcg", "silead", "oplus_fp",
+		"fp_common", "goodix", "fpc", "chargepump", "sc8547", "hl7138",
+		"pm8008", "wl2868", "984000",
+	};
+	static char out[4096] __initdata;
+	static char path[192] __initdata;
+	size_t pos = 0;
+	int off = -1, depth = 0, k;
+
+	while ((off = fdt_next_node(stock, off, &depth)) >= 0) {
+		const char *name = fdt_get_name(stock, off, NULL);
+		int clen = 0, rlen = 0;
+		const char *compat = fdt_getprop(stock, off, "compatible", &clen);
+		bool hit = false;
+
+		for (k = 0; k < ARRAY_SIZE(keys); k++) {
+			if (sm7325_str_contains_ci(name, keys[k]) ||
+			    (compat && clen > 0 && sm7325_str_contains_ci(compat, keys[k]))) {
+				hit = true;
+				break;
+			}
+		}
+		if (!hit)
+			continue;
+		if (fdt_get_path(stock, off, path, sizeof(path)) < 0)
+			continue;
+
+		sm7325_append_str(out, sizeof(out), &pos, path);
+		sm7325_append_str(out, sizeof(out), &pos, " c=");
+		sm7325_append_str(out, sizeof(out), &pos, compat ? compat : "-");
+		{
+			const fdt32_t *reg = fdt_getprop(stock, off, "reg", &rlen);
+			if (reg && rlen >= 4) {
+				sm7325_append_str(out, sizeof(out), &pos, " reg=");
+				sm7325_append_hex32(out, sizeof(out), &pos, fdt32_to_cpu(reg[0]));
+			}
+		}
+		{
+			static const char *const gprops[] = {
+				"qcom,vooc-switch1-gpio", "qcom,vooc-switch2-gpio",
+				"qcom,vooc-reset-gpio", "qcom,vooc-clock-gpio",
+				"qcom,vooc-data-gpio", "qcom,vooc-mcu-id-gpio",
+				"irq-gpios", "rst-gpios", "avdd-gpios",
+				"sil,silead_irq", "sil,silead_reset",
+				"oplus,fp_gpio_0", "oplus,fp_gpio_1",
+			};
+			int g;
+			for (g = 0; g < ARRAY_SIZE(gprops); g++) {
+				int glen = 0;
+				const fdt32_t *gp = fdt_getprop(stock, off, gprops[g], &glen);
+				if (gp && glen >= 8) {
+					sm7325_append_str(out, sizeof(out), &pos, " ");
+					sm7325_append_str(out, sizeof(out), &pos, gprops[g]);
+					sm7325_append_str(out, sizeof(out), &pos, "=");
+					sm7325_append_hex32(out, sizeof(out), &pos, fdt32_to_cpu(gp[1]));
+				}
+			}
+		}
+		sm7325_append_str(out, sizeof(out), &pos, "\n");
+		if (pos + 64 >= sizeof(out))
+			break;
+	}
+	out[pos] = '\0';
+	if (pos > 0)
+		fdt_setprop_string(dst, 0, "sm7325,stock-hw", out);
+}
+
 static int __init martini_prepare_fdt(void *dst, size_t capacity,
 				      const void *stage, size_t stage_size,
 				      const void *stock, size_t stock_size)
@@ -856,8 +984,38 @@ static int __init martini_prepare_fdt(void *dst, size_t capacity,
 	ret = fdt_open_into(stage, dst, capacity);
 	if (!ret)
 		ret = fdt_setprop_u32(dst, 0, "oplus,dtsi_no", proj);
+	if (!ret) {
+		to = fdt_path_offset(dst, "/memory@80000000");
+		if (to < 0)
+			ret = to;
+	}
 	if (!ret)
 		ret = fdt_setprop(dst, to, "reg", ranges, len);
+	if (!ret) {
+		int prop;
+
+		fdt_for_each_property_offset(prop, stock, from) {
+			const char *pname = NULL;
+			const void *pval;
+			int plen = 0;
+
+			pval = fdt_getprop_by_offset(stock, prop, &pname, &plen);
+			if (!pval || !pname || plen < 0)
+				continue;
+			if (strncmp(pname, "ddr_", 4) != 0)
+				continue;
+			to = fdt_path_offset(dst, "/memory@80000000");
+			if (to < 0) {
+				ret = to;
+				break;
+			}
+			ret = fdt_setprop(dst, to, pname, pval, plen);
+			if (ret)
+				break;
+		}
+	}
+	if (!ret)
+		ret = martini_rename_node(dst, "/memory@80000000", "/memory");
 	if (!ret)
 		ret = martini_copy_chosen(dst, stock);
 	if (!ret)
@@ -895,9 +1053,22 @@ static int __init martini_prepare_fdt(void *dst, size_t capacity,
 		int r1 = martini_rename_node(dst, "/soc@0/usb@a600000", "/soc@0/dwc3@a600000");
 		if (r1 && r1 != -FDT_ERR_NOTFOUND)
 			ret = r1;
+		if (!ret) {
+			int r2 = martini_rename_node(dst, "/soc@0/mmc@8804000", "/soc@0/sdhci@8804000");
+			if (r2 && r2 != -FDT_ERR_NOTFOUND)
+				ret = r2;
+		}
+		if (!ret) {
+			int r3 = martini_rename_node(dst, "/soc@0/display-subsystem@ae00000",
+						     "/soc@0/qcom,mdss_mdp@ae00000");
+			if (r3 && r3 != -FDT_ERR_NOTFOUND)
+				ret = r3;
+		}
 		if (!ret)
 			ret = martini_rename_node(dst, "/soc@0", "/soc");
 	}
+	if (!ret)
+		sm7325_record_stock_peripherals(dst, stock);
 	return ret ? ret : fdt_pack(dst);
 }
 #else

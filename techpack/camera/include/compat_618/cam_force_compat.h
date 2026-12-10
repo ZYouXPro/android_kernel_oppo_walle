@@ -124,7 +124,21 @@ static inline int of_get_gpio(struct device_node *np, int index)
 
 static inline int of_fdt_get_ddrtype(void)
 {
-	return 0x8; /* LPDDR5 on SM8350/9RT */
+	struct device_node *mem_node;
+	u32 ddr_type = 0;
+	int ret;
+
+	mem_node = of_find_node_by_path("/memory");
+	if (mem_node) {
+		ret = of_property_read_u32(mem_node, "ddr_device_type", &ddr_type);
+		of_node_put(mem_node);
+		if (!ret && ddr_type)
+			return ddr_type;
+	}
+
+	if (of_machine_is_compatible("qcom,sm7325"))
+		return 0x7; /* LPDDR4X fallback on SM7325 (Yupik) */
+	return 0x8; /* LPDDR5 fallback on SM8350/9RT */
 }
 
 struct iommu_fault_ids {

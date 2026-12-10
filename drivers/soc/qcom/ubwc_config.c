@@ -77,6 +77,16 @@ static const struct qcom_ubwc_cfg_data sc7280_data = {
 	.macrotile_mode = true,
 };
 
+static const struct qcom_ubwc_cfg_data sm7325_lpddr5_data = {
+	.ubwc_enc_version = UBWC_3_0,
+	.ubwc_dec_version = UBWC_4_0,
+	.ubwc_swizzle = UBWC_SWIZZLE_ENABLE_LVL2 |
+			UBWC_SWIZZLE_ENABLE_LVL3,
+	.ubwc_bank_spread = true,
+	.highest_bank_bit = 15,
+	.macrotile_mode = true,
+};
+
 static const struct qcom_ubwc_cfg_data sc8180x_data = {
 	.ubwc_enc_version = UBWC_3_0,
 	.ubwc_dec_version = UBWC_3_0,
@@ -289,6 +299,18 @@ const struct qcom_ubwc_cfg_data *qcom_ubwc_config_get_data(void)
 	if (!match) {
 		pr_err("Couldn't find UBWC config data for this platform!\n");
 		return ERR_PTR(-EINVAL);
+	}
+
+	if (match->data == &sc7280_data) {
+		struct device_node *mem = of_find_node_by_path("/memory");
+		u32 ddr_type = 0;
+
+		if (mem) {
+			of_property_read_u32(mem, "ddr_device_type", &ddr_type);
+			of_node_put(mem);
+			if (ddr_type == 8 || ddr_type == 9)
+				return &sm7325_lpddr5_data;
+		}
 	}
 
 	return match->data;

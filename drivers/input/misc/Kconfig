@@ -878,6 +878,20 @@ config INPUT_XEN_KBDDEV_FRONTEND
 	  To compile this driver as a module, choose M here: the
 	  module will be called xen-kbdfront.
 
+config INPUT_OPLUS_AW8697_HAPTIC
+	bool "OPLUS Awinic AW8697 Haptic Linear Motor Driver"
+	depends on I2C && NEW_LEDS && LEDS_CLASS
+	help
+	  Say Y here to enable the Awinic AW8697 linear resonant actuator
+	  haptic driver for OPLUS SM7325 devices (OPPO K9s / realme Q3s).
+
+config INPUT_OPLUS_SILEAD_FP
+	tristate "OPLUS FP common (/proc/fp_id) and Silead side fingerprint driver"
+	depends on OF && NET
+	help
+	  Say Y here to enable OPLUS fingerprint ID proc node (/proc/fp_id)
+	  and the Silead GSL6159 side fingerprint platform driver (/dev/silead_fp).
+
 config INPUT_IDEAPAD_SLIDEBAR
 	tristate "IdeaPad Laptop Slidebar"
 	depends on INPUT

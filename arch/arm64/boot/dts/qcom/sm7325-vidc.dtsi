@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Qualcomm SM7325 (Yupik) MSM V4L2 video codec (msm_vidc) device tree node.
+ * Exposes /dev/video32 (decoder) and /dev/video33 (encoder) for vendor Codec2 HAL.
+ */
+
+&venus {
+	status = "disabled";
+};
+
+&soc {
+	msm_vidc: qcom,vidc@aa00000 {
+		compatible = "qcom,msm-vidc", "qcom,yupik-vidc";
+		status = "okay";
+		reg = <0x0 0x0aa00000 0x0 0x0100000>;
+		interrupts = <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH>;
+
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		power-domains = <&rpmhpd SC7280_CX>,
+				<&videocc MVSC_GDSC>,
+				<&videocc MVS0_GDSC>;
+		power-domain-names = "cx", "iris-ctl", "vcodec";
+
+		clock-names = "video_cc_mvsc_ctl_axi",
+			      "video_cc_mvs0_ctl_axi",
+			      "core_clk",
+			      "vcodec_clk",
+			      "iface_clk";
+		clocks = <&videocc VIDEO_CC_MVSC_CTL_AXI_CLK>,
+			 <&videocc VIDEO_CC_MVS0_AXI_CLK>,
+			 <&videocc VIDEO_CC_MVSC_CORE_CLK>,
+			 <&videocc VIDEO_CC_MVS0_CORE_CLK>,
+			 <&videocc VIDEO_CC_VENUS_AHB_CLK>;
+		qcom,proxy-clock-names = "video_cc_mvsc_ctl_axi",
+					 "video_cc_mvs0_ctl_axi",
+					 "core_clk",
+					 "vcodec_clk",
+					 "iface_clk";
+		/* Mask: Bit0: Clock Scaling, Bit1: Mem Retention */
+		qcom,clock-configs = <0x0 0x0 0x1 0x1 0x0>;
+		qcom,allowed-clock-rates = <133333333 240000000
+					    335000000 424000000 460000000>;
+
+		qcom,reg-presets = <0xB0088 0x0 0x11>;
+
+		vidc,firmware-name = "vpu20_1v";
+		pas-id = <9>;
+		memory-region = <&video_mem>;
+
+		interconnect-names = "venus-cnoc", "venus-ddr";
+		interconnects = <&gem_noc MASTER_APPSS_PROC 0 &cnoc2 SLAVE_VENUS_CFG 0>,
+				<&mmss_noc MASTER_VIDEO_P0 0 &mc_virt SLAVE_EBI1 0>;
+		qcom,bus-range-kbps = <1000 1000
+				       1000 8000000>;
+
+		non_secure_cb {
+			compatible = "qcom,msm-vidc,context-bank";
+			label = "venus_ns";
+			iommus = <&apps_smmu 0x2180 0x0020>;
+			qcom,iommu-dma-addr-pool = <0x25800000 0xba800000>;
+			qcom,iommu-faults = "non-fatal";
+			buffer-types = <0xfff>;
+			virtual-addr-pool = <0x25800000 0xba800000>;
+			dma-coherent-hint-cached;
+		};
+
+		secure_non_pixel_cb {
+			compatible = "qcom,msm-vidc,context-bank";
+			label = "venus_sec_non_pixel";
+			qcom,iommu-vmid = <0xB>;
+			buffer-types = <0x480>;
+			virtual-addr-pool = <0x01000000 0x24800000>;
+			qcom,secure-context-bank;
+		};
+
+		secure_bitstream_cb {
+			compatible = "qcom,msm-vidc,context-bank";
+			label = "venus_sec_bitstream";
+			qcom,iommu-vmid = <0x9>;
+			buffer-types = <0x241>;
+			virtual-addr-pool = <0x00500000 0xdfb00000>;
+			qcom,secure-context-bank;
+		};
+
+		secure_pixel_cb {
+			compatible = "qcom,msm-vidc,context-bank";
+			label = "venus_sec_pixel";
+			qcom,iommu-vmid = <0xA>;
+			buffer-types = <0x106>;
+			virtual-addr-pool = <0x00500000 0xdfb00000>;
+			qcom,secure-context-bank;
+		};
+	};
+};

@@ -43,3 +43,5 @@ obj-$(CONFIG_VIDEO_MUX)			+= video-mux.o
 obj-$(CONFIG_MSM_CVP) += msm/cvp/
 
 obj-$(CONFIG_MSM_GLOBAL_SYNX) += msm/synx/
+
+obj-$(CONFIG_MSM_VIDC_V4L2) += msm/vidc/

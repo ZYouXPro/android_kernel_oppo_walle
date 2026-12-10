@@ -62,7 +62,7 @@
 #define ILI7807S_CORE_VER_1430		0x01040300
 
 #define ILI7807S_FW_RETRY_MS		1000
-#define ILI7807S_FW_MAX_RETRIES		45
+#define ILI7807S_FW_MAX_RETRIES		300
 
 struct ili7807s_fw_block {
 	const char *name;
@@ -637,8 +637,8 @@ static void ili7807s_fw_load_work(struct work_struct *work)
 	ret = request_firmware(&fw, ts->fw_name, ts->dev);
 	if (ret) {
 		if (++ts->fw_retries <= ILI7807S_FW_MAX_RETRIES) {
-			schedule_delayed_work(&ts->fw_work,
-					      msecs_to_jiffies(ILI7807S_FW_RETRY_MS));
+			queue_delayed_work(system_long_wq, &ts->fw_work,
+					   msecs_to_jiffies(ILI7807S_FW_RETRY_MS));
 		} else {
 			dev_err(ts->dev, "gave up requesting %s (%d)\n", ts->fw_name, ret);
 		}
@@ -895,7 +895,7 @@ static int ili7807s_spi_probe(struct spi_device *spi)
 		 ts->max_x, ts->max_y, ts->fw_name, spi->irq);
 
 	/* Defer firmware fetch until Android /odm + ueventd are up */
-	schedule_delayed_work(&ts->fw_work, msecs_to_jiffies(3500));
+	queue_delayed_work(system_long_wq, &ts->fw_work, msecs_to_jiffies(3500));
 	return 0;
 
 err_vfree:

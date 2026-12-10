@@ -283,6 +283,10 @@ config SPECTRA_JPEG
 	bool "Spectra JPEG"
 	default y
 
+config SPECTRA_LRME
+	bool "Spectra LRME"
+	default n
+
 config SPECTRA_OPLUS
 	bool "Spectra OPLUS extensions"
 	default y

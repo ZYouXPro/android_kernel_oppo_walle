@@ -5,6 +5,7 @@
  * Copyright (c) 2012, NVIDIA CORPORATION.  All rights reserved.
  */
 
+#include <linux/dma-mapping.h>
 #include <linux/export.h>
 #include <linux/iommu.h>
 #include <linux/limits.h>
@@ -192,6 +193,81 @@ iommu_resv_region_get_type(struct device *dev,
 	return IOMMU_RESV_RESERVED;
 }
 
+#if IS_ENABLED(CONFIG_OF_ADDRESS)
+static void of_iommu_get_qcom_resv_regions(struct device *dev,
+					   struct list_head *list)
+{
+	struct device_node *np = dev->of_node;
+	const __be32 *prop;
+	int len;
+
+	if (!np)
+		return;
+
+	prop = of_get_property(np, "qcom,iommu-dma-addr-pool", &len);
+	if (prop && len >= 2 * sizeof(__be32)) {
+		int cells = len / sizeof(__be32);
+		int naddr = of_n_addr_cells(np);
+		int nsize = of_n_size_cells(np);
+		u64 base = 0, size = 0;
+		bool valid = false;
+
+		if (cells == 2) {
+			base = be32_to_cpup(prop);
+			size = be32_to_cpup(prop + 1);
+			valid = true;
+		} else if (naddr > 0 && nsize > 0 && cells >= naddr + nsize) {
+			base = of_read_number(prop, naddr);
+			size = of_read_number(prop + naddr, nsize);
+			valid = true;
+		}
+
+		if (valid && size > 0) {
+			const u64 max_iova = min_t(u64, DMA_BIT_MASK(48),
+						   (u64)SIZE_MAX);
+			u64 pool_end = base + size;
+
+			if (base > 0) {
+				struct iommu_resv_region *region;
+
+				region = iommu_alloc_resv_region(0, base, 0,
+								 IOMMU_RESV_RESERVED,
+								 GFP_KERNEL);
+				if (region)
+					list_add_tail(&region->list, list);
+			}
+
+			if (pool_end > base && pool_end <= max_iova) {
+				struct iommu_resv_region *region;
+
+				region = iommu_alloc_resv_region(pool_end,
+								 max_iova - pool_end + 1,
+								 0, IOMMU_RESV_RESERVED,
+								 GFP_KERNEL);
+				if (region)
+					list_add_tail(&region->list, list);
+			}
+		}
+	}
+
+	prop = of_get_property(np, "iova-region-discard", &len);
+	if (prop && len == 2 * sizeof(__be32)) {
+		u64 dstart = be32_to_cpup(prop);
+		u64 dsize = be32_to_cpup(prop + 1);
+
+		if (dsize > 0) {
+			struct iommu_resv_region *region;
+
+			region = iommu_alloc_resv_region(dstart, dsize, 0,
+							 IOMMU_RESV_RESERVED,
+							 GFP_KERNEL);
+			if (region)
+				list_add_tail(&region->list, list);
+		}
+	}
+}
+#endif
+
 /**
  * of_iommu_get_resv_regions - reserved region driver helper for device tree
  * @dev: device for which to get reserved regions
@@ -267,6 +343,8 @@ void of_iommu_get_resv_regions(struct device *dev, struct list_head *list)
 			}
 		}
 	}
+
+	of_iommu_get_qcom_resv_regions(dev, list);
 #endif
 }
 EXPORT_SYMBOL(of_iommu_get_resv_regions);

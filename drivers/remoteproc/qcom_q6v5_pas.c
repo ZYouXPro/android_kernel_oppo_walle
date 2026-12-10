@@ -679,6 +679,54 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
 	}
 }
 
+static struct qcom_pas *sm7325_adsp_pas;
+
+static ssize_t sm7325_boot_adsp_store(struct kobject *kobj,
+				      struct kobj_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct qcom_pas *pas = READ_ONCE(sm7325_adsp_pas);
+	int val;
+
+	if (kstrtoint(buf, 0, &val) || val != 1)
+		return -EINVAL;
+	if (!pas)
+		return -ENODEV;
+	if (pas->rproc->state == RPROC_RUNNING)
+		return count;
+
+	pas->modem_start_deadline = jiffies + msecs_to_jiffies(60000);
+	mod_delayed_work(system_long_wq, &pas->modem_start_work, 0);
+	return count;
+}
+
+static ssize_t sm7325_boot_adsp_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	struct qcom_pas *pas = READ_ONCE(sm7325_adsp_pas);
+
+	return sysfs_emit(buf, "%d\n", pas && pas->rproc->state == RPROC_RUNNING);
+}
+
+static struct kobj_attribute sm7325_boot_adsp_attr =
+	__ATTR(boot, 0644, sm7325_boot_adsp_show, sm7325_boot_adsp_store);
+
+static void sm7325_boot_adsp_sysfs_init(struct qcom_pas *pas)
+{
+	static struct kobject *kobj;
+
+	WRITE_ONCE(sm7325_adsp_pas, pas);
+	if (kobj)
+		return;
+	kobj = kobject_create_and_add("boot_adsp", kernel_kobj);
+	if (!kobj)
+		return;
+	if (sysfs_create_file(kobj, &sm7325_boot_adsp_attr.attr)) {
+		kobject_put(kobj);
+		kobj = NULL;
+	}
+}
+
 static void martini_modem_start(struct work_struct *work)
 {
 	struct qcom_pas *pas = container_of(to_delayed_work(work),
@@ -693,12 +741,14 @@ static void martini_modem_start(struct work_struct *work)
 		ret = request_firmware_direct(&fw, pas->rproc->firmware, &pas->rproc->dev);
 	if ((ret == -ENOENT || ret == -EAGAIN) &&
 	    time_before(jiffies, pas->modem_start_deadline)) {
-		schedule_delayed_work(&pas->modem_start_work, msecs_to_jiffies(1000));
+		queue_delayed_work(system_long_wq, &pas->modem_start_work,
+				   msecs_to_jiffies(1000));
 		return;
 	}
 	if (!ret) {
 		release_firmware(fw);
-		ret = rproc_boot(pas->rproc);
+		if (pas->rproc->state != RPROC_RUNNING)
+			ret = rproc_boot(pas->rproc);
 	}
 	if (ret)
 		dev_err(pas->dev, "Delayed rproc start failed (%s): %d\n",
@@ -822,8 +872,10 @@ static int qcom_pas_probe(struct platform_device *pdev)
 		schedule_delayed_work(&pas->modem_start_work, msecs_to_jiffies(8000));
 	} else if (of_machine_is_compatible("qcom,sm7325") &&
 		   of_device_is_compatible(pdev->dev.of_node, "qcom,sc7280-adsp-pas")) {
-		pas->modem_start_deadline = jiffies + msecs_to_jiffies(35000);
-		schedule_delayed_work(&pas->modem_start_work, msecs_to_jiffies(3000));
+		pas->modem_start_deadline = jiffies + msecs_to_jiffies(180000);
+		queue_delayed_work(system_long_wq, &pas->modem_start_work,
+				   msecs_to_jiffies(3000));
+		sm7325_boot_adsp_sysfs_init(pas);
 	}
 
 	return 0;
@@ -850,6 +902,8 @@ static void qcom_pas_remove(struct platform_device *pdev)
 {
 	struct qcom_pas *pas = platform_get_drvdata(pdev);
 
+	if (READ_ONCE(sm7325_adsp_pas) == pas)
+		WRITE_ONCE(sm7325_adsp_pas, NULL);
 	cancel_delayed_work_sync(&pas->modem_start_work);
 	rproc_del(pas->rproc);
 
